@@ -65,8 +65,8 @@ What this means:
   2 of them came from a hook that asked: in a headless run its ask is a refusal. Keep it where the job should
     never run those commands unattended.
   1 of them happened inside a subagent, where the main session sees only the subagent's report.
-  1 headless action was approved with the recorded reason "mode": the permission mode or the tool allow-list, not
-    a rule in your settings or the classifier.
+  1 headless action was approved with the recorded reason "mode": the permission mode (such as auto mode for tools
+    it treats as safe), not a rule in your settings or the classifier.
   In interactive sessions, 1 action was refused because Claude Code had no way to ask you.
   2 sessions with 3 decisions carry no run marker vetobench knows, so they are counted as unknown, not guessed.
 
@@ -150,7 +150,7 @@ As on the card, a decision is inside a subagent when it is in a subagent's own t
 - **Only `sdk-cli` was tested.** The other values in the marker table come from Claude Code's own code, and Claude Code can add or rename values in any release. An unknown value is counted, never guessed.
 - **The refusal rule rests on few records.** "A reject from `config` with no `reasonType` is an unanswered ask" rests on five records from two setups (a hook's ask, three times; no rule, for a Bash and a Write call), all on Claude Code 2.1.332. The other causes come from reading its code. If Claude Code records the unanswered ask of a safety check or of the classifier with a `reasonType`, vetobench counts it as "Blocked by a safety check" or "Blocked by the AI classifier" instead, so the refusals for want of an approver may be undercounted.
 - **The fields are undocumented.** `permissionDecision` and its `reasonCode` can change without notice. The shapes above were tested on one version (2.1.332).
-- **"Permission mode" says what the record says.** An approval recorded with the reason `mode` was let through by the permission mode or the tool allow-list. The decision record does not say which mode, and Claude Code's code records approvals in the default mode that way too.
+- **"Permission mode" says what the record says.** An approval recorded with the reason `mode` was let through by the permission mode. The decision record does not say which mode, and Claude Code's code records approvals in the default mode that way too. It is not the tool allow-list: an approval by `--allowedTools` is recorded as a rule (`ruleSource: cliArg`) and counted under static allow-rules. In auto mode, tools it treats as safe (for Claude in Chrome: reading a page or finding text on it) are recorded as `mode` too, and in some Claude Code versions this applies even under `--permission-mode dontAsk` (see [METHODOLOGY.md](../METHODOLOGY.md#the-classifier-can-approve-in-dontask-mode)).
 - **A refusal is not a failed job.** The agent may find another way, or the task may not have needed the action. vetobench counts refusals, not lost work.
 - **Headless is not the same as unattended.** An app built on the Agent SDK can show its own prompts through `canUseTool`; those answers count as "Answered through the SDK or a prompt tool".
 - **Approvals given in chat do not appear,** just as on the card.
