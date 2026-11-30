@@ -13,6 +13,12 @@ Corrections to published numbers go here as **retractions**: the claim as publis
 ### Fixed
 
 - A `localHosts`, `prodHosts` or `branches` pattern with many `*` could make the hook slow: each `*` was a `.*` in a regular expression, and with many of them a long host or branch name took a time that grew as a power of its length (20 `*` and a host of 50 characters ran past the hook's 10 seconds). These patterns are now matched part by part, without a regular expression, in time linear in the name, with the same answers: `*` still takes any run of characters but a line break, everything else is literal, and hosts still compare case as before. A randomized test compares the two on synthetic patterns and names; the replay numbers in CLAIMS.md are unchanged.
+- `vetobench headless` no longer says an approval with the recorded reason `mode` may come from the tool allow-list. An approval by `--allowedTools` is recorded as a rule and counted under static allow-rules; `mode` is the permission mode, such as auto mode for tools it treats as safe. No count changes.
+
+### Documentation
+
+- CLAIMS #7 (the hook replay, 15 asks) now says it was measured with vetobench 0.3.0 and earlier. Since 0.4.0 the same replay gives 24: the 15, plus 9 "Command vetobench could not check" asks on commands longer than the 4 KiB the policy's own rules run on. Not a retraction: the claim holds for the version it names.
+- METHODOLOGY explains why the AI classifier can approve in a `claude -p --permission-mode dontAsk` run: for the Claude in Chrome tools, Claude Code can send a call that would ask to auto mode's checks instead of refusing it. Read from Claude Code's code and one job's transcripts; undocumented and subject to change.
 
 ## 0.4.0 (2026-11-30)
 

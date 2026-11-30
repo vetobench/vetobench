@@ -301,7 +301,7 @@ test('the footer: fixed text, chosen by which counts are not zero', async () => 
     assert.ok(all.some((l) => l.startsWith('2 of them came from a hook that asked')))
     assert.ok(all.some((l) => l.startsWith('1 of them happened inside a subagent,')))
     assert.ok(all.some((l) => l.startsWith('In interactive sessions, 1 action was refused because Claude Code had no way to ask you.')))
-    assert.ok(all.some((l) => l.startsWith('1 headless action was approved with the recorded reason "mode": the permission mode or the tool allow-list')))
+    assert.ok(all.some((l) => l.startsWith('1 headless action was approved with the recorded reason "mode": the permission mode (such as auto mode')))
     assert.ok(!all.some((l) => /bypassPermissions|acceptEdits|background/.test(l)), 'no cause the records do not carry')
     assert.ok(all.some((l) => l.startsWith('2 sessions with 3 decisions carry no run marker vetobench knows')))
     for (const line of renderHeadless(await scanHeadless(FIXTURE), { version: VERSION }).split('\n')) assert.ok(line.length <= 130, line)
@@ -324,8 +324,8 @@ test('the footer for exactly one refusal is singular', async () => {
         'with --settings), or run that task interactively.',
       'It came from a hook that asked: in a headless run its ask is a refusal. Keep it where the job should never run those commands unattended.',
       "It happened inside a subagent, where the main session sees only the subagent's report.",
-      '2 headless actions were approved with the recorded reason "mode": the permission mode or the tool allow-list, not a rule in ' +
-        'your settings or the classifier.',
+      '2 headless actions were approved with the recorded reason "mode": the permission mode (such as auto mode for tools it treats ' +
+        'as safe), not a rule in your settings or the classifier.',
     ])
     assert.match(renderHeadless(h, { version: VERSION }), /Refused because no one could approve: 1 \(1 inside a subagent\)/)
   } finally {
