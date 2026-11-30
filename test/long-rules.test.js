@@ -231,8 +231,8 @@ test('the worst fast rules stay quick on text made to slow them down', () => {
     assert.deepEqual(d.categories, want)
     assert.ok(ms < 2000, `${ms} ms`)
   }
-  // The costliest shapes at their tier's sum, at half the tier's length (a quarter of the time): a four-letter literal
-  // text, the open-ended repeat and a tail of \w that matches at every place, on text of that literal text repeated.
+  // The costliest shapes at their tier's sum (cost 2 each), at half the tier's length (a quarter of the time): a
+  // six-letter literal text, the open-ended repeat and a tail of \w that matches at every place, on that text repeated.
   for (const [rules, n] of [[[{ match: 'abcdef.*\\w{8}Q' }], 8 * 1024], [Array.from({ length: 4 }, (_, i) => ({ match: `abcdef.*\\w{8}${'QRST'[i]}` })), 4 * 1024]]) {
     const policy = compilePolicy({ rules })
     assert.equal(policy.fastText, n * 2)
