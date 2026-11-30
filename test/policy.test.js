@@ -365,11 +365,13 @@ test('--json: a stable shape of counts, fixed codes and references', () => {
   const r = JSON.parse(policyCommand(['check', join(FIXTURES, 'silenced.json'), '--json'], { version: '9.9.9', cwd: HERE }).text)
   assert.equal(r.vetobench, '9.9.9')
   const c = r.policyCheck
-  assert.deepEqual(Object.keys(c), ['pass', 'loaded', 'error', 'ownersDropped', 'problems', 'warnings', 'notes', 'summary', 'notRun', 'coverage',
-    'harmless', 'findings', 'findingsOmitted'])
+  assert.deepEqual(Object.keys(c), ['pass', 'loaded', 'error', 'ownersDropped', 'problems', 'warnings', 'notes', 'summary', 'notRun',
+    'longCommands', 'coverage', 'harmless', 'findings', 'findingsOmitted'])
   assert.deepEqual(c.summary, { builtIn: 12, categories: 12, disabled: [], rules: 1, ignore: 1, localHosts: 0, prodHosts: 1, branches: 2,
     remoteIsProd: true, unknownIsProd: true, owners: 0 })
   assert.deepEqual(c.notRun, { rules: { ref: null, refs: 0 }, ignore: { ref: null, refs: 0 } })
+  // Its one rule starts with a scan, so it runs only on commands of up to 4 KiB.
+  assert.deepEqual(c.longCommands, { limit: 4096, rules: 1, fast: 0, shortOnly: { ref: 'rules[0]', refs: 1 } })
   assert.deepEqual(c.findingsOmitted, [])
   assert.deepEqual(c.coverage.map((x) => x.category), BUILT_INS)
   for (const x of c.coverage) {
@@ -382,8 +384,11 @@ test('--json: a stable shape of counts, fixed codes and references', () => {
   }
   assert.deepEqual(c.harmless.map((x) => x.sample), HARMLESS_SAMPLES.map((h) => h.id))
   assert.deepEqual(c.findings, [{ section: 'cost', level: 'warn', ref: 'rules[0]', code: 'scan-first',
-    text: 'starts with a scan (such as .*, \\s* or [^;]*), which reads on from every command start: put literal text first, such as the program name' }])
-  assert.deepEqual([c.pass, c.problems, c.warnings, c.notes], [false, 1, 1, 0])
+    text: 'starts with a scan (such as .*, \\s* or [^;]*), which reads on from every command start: put literal text first, such as the program name' },
+  { section: 'long', level: 'note', ref: 'rules[0]', code: 'short-commands-only',
+    text: 'runs only on commands of up to 4 KiB: on a longer one the hook asks "Command vetobench could not check" unless something else asks; ' +
+      'to run it on longer commands, start it with literal text and use at most one open-ended repeat' }])
+  assert.deepEqual([c.pass, c.problems, c.warnings, c.notes], [false, 1, 1, 1])
   assert.deepEqual(rowOf(c, 'push-to-main').reasons, [{ code: 'ignore', ref: 'ignore[0]', refs: 1, samples: 2 }])
 })
 
@@ -591,7 +596,8 @@ test('a work budget: many costly patterns that each pass the shape checks are no
     // The same patterns run on every machine: the first ones that fit, by fixed weights, never by a clock.
     const ran = field === 'ignore' ? 2 : 30
     assert.equal(r.notRun[field].refs, n - ran, `${field} × ${n}`)
-    assert.match(r.notRun[field].ref, new RegExp(`^${field}\\[${ran}\\], ${field}\\[${ran + 1}\\]`))
+    const refs = `${field}[${ran}], ${field}[${ran + 1}]`
+    assert.match(r.notRun[field].ref, new RegExp(`^${refs.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`))
     const over = r.findings.filter((f) => f.code === 'over-budget')
     assert.equal(over[0].ref, `${field}[${ran}]`)
     assert.match(over[0].text, /would go past the check's work budget; so this check did not run it on its made-up commands$/)

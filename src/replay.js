@@ -3,6 +3,7 @@
 // The one text from a policy file that is printed is an owner label, which compilePolicy restricts to a short name.
 import { readFileSync, existsSync } from 'node:fs'
 import { listTranscripts, jsonlLines, parseLine, isSecretRule } from './analyze.js'
+import { fastRule } from './regex-shape.js'
 
 /** Ask categories, in display order. The names are fixed: a policy file can switch them off or add rules to them, never rename them. */
 export const CATEGORIES = [
@@ -58,9 +59,20 @@ export const MAX_VARS = 256
  * simple one can still take a long time on a long run of blanks or of `NAME=value;`. Rules, which the anchor puts behind
  * every command start (a rule that begins with `.*` then costs about the cube of the length), run only on a command
  * whose text with heredoc bodies cut out is at most MAX_RULE_TEXT characters; on a longer one they are left out
- * (incomplete). Ignore patterns, tested as written, run only on commands of at most MAX_IGNORE_TEXT characters; a
- * longer one is skipped by none. */
+ * (incomplete). A fast rule (fastRule in regex-shape.js: literal text first, at most one open-ended repeat) costs at
+ * worst about its text's length squared over its literal's length, so it runs on longer text while the policy's fast
+ * rules are few: on up to 16 KiB (MAX_FAST_RULE_TEXT) with at most 4 of them, on up to 8 KiB with at most 20
+ * (MAX_FAST_RULES); with more, every rule keeps MAX_RULE_TEXT (FAST_RULE_TEXT, fastRuleText). The tiers come from timing
+ * the costliest fast rules the shape allows, that many at a time, on text made to slow them down (see docs/hook.md and
+ * test/long-rules.test.js). Ignore patterns, tested as written, run only on commands of at most MAX_IGNORE_TEXT
+ * characters; a longer one is skipped by none. */
 export const MAX_RULE_TEXT = 4096
+export const MAX_FAST_RULE_TEXT = 16 * 1024
+export const MAX_FAST_RULES = 20
+/** [most fast rules in the policy, the text they run on], from the longest text down. */
+export const FAST_RULE_TEXT = Object.freeze([Object.freeze([4, MAX_FAST_RULE_TEXT]), Object.freeze([MAX_FAST_RULES, 8 * 1024])])
+/** The longest text a policy's fast rules run on, for a policy with this many of them: MAX_RULE_TEXT past the last tier. */
+export const fastRuleText = (count) => FAST_RULE_TEXT.find(([most]) => count <= most)?.[1] ?? MAX_RULE_TEXT
 export const MAX_IGNORE_TEXT = 32 * 1024
 
 /** Thrown when a command line goes past a limit that could hide a command from the detectors. */
@@ -906,6 +918,176 @@ function matchRx(r, where) {
   return regex(r.anywhere ? r.match : `${CMD_START}(?:${r.match})`, flags, `${where}.match`)
 }
 
+// ---- Where a command can start, for fast rules ----
+//
+// CMD_START is S B K? N* U?: a start (S: the start of the text, a line break, ; & | ( or $( ), blanks (B), an optional
+// do, then or else with blanks (K), any number of NAME=value with blanks (N), and an optional sudo, command or timeout
+// with its seconds, with blanks (U). The engine, given the anchored rule, tries it from every start and walks the N*
+// chain from each, so a long run of NAME=value costs about its length squared, per rule. anchorIndex finds where the
+// anchor can end once per command and per flags, walking each NAME=value once: the pieces that the flags change (S B K
+// as a lookbehind, a NAME=, sudo, command, timeout and its seconds) are the anchor's own pieces as sticky regular
+// expressions with the rule's flags, and the blanks between them are found character by character, as \s and [^\S\n]
+// match them under every flag. It answers for a place whose character is not a blank; for any other place, the anchor
+// itself as a lookbehind (anchorAt) answers.
+
+/** The characters \s matches, under every flag (test/long-rules.test.js compares them with the engine's). */
+export const WHITESPACE = [9, 10, 11, 12, 13, 32, 0xa0, 0x1680, 0x2000, 0x2001, 0x2002, 0x2003, 0x2004, 0x2005, 0x2006, 0x2007, 0x2008, 0x2009,
+  0x200a, 0x2028, 0x2029, 0x202f, 0x205f, 0x3000, 0xfeff]
+const SPACE_CODES = new Set(WHITESPACE)
+const isSpaceCode = (c) => SPACE_CODES.has(c)
+/** A blank: what [^\S\n] matches. */
+const isBlankCode = (c) => c !== 10 && SPACE_CODES.has(c)
+/** After these a command can start with nothing between (`$(` ends with `(`). */
+const START_AFTER = new Set([';', '&', '|', '('])
+
+const ANCHORS = new Map()
+const PIECES = new Map()
+/** The command-start anchor as a lookbehind, sticky, per the flags that change what it matches (i, m, u, as key): it
+ * matches at a position where CMD_START can end, and nowhere else. */
+function anchorAt(key) {
+  let rx = ANCHORS.get(key)
+  if (!rx) ANCHORS.set(key, (rx = new RegExp(`(?<=${CMD_START})`, `${key}y`)))
+  return rx
+}
+function pieces(key) {
+  let p = PIECES.get(key)
+  if (!p) {
+    const y = `${key}y`
+    PIECES.set(key, (p = {
+      head: new RegExp(String.raw`(?<=(?:^|\n|[;&|(]|\$\()[^\S\n]*(?:(?:do|then|else)[^\S\n]+)?)`, y),
+      name: new RegExp('[A-Za-z_][A-Za-z0-9_]*=', y),
+      sudo: new RegExp('sudo', y),
+      command: new RegExp('command', y),
+      timeout: new RegExp('timeout', y),
+      seconds: new RegExp(String.raw`\d+[smh]?`, y),
+    }))
+  }
+  return p
+}
+/** Where a sticky regular expression's match from `at` ends, or -1. */
+const endOf = (rx, text, at) => {
+  rx.lastIndex = at
+  return rx.test(text) ? rx.lastIndex : -1
+}
+
+/**
+ * Whether CMD_START, with the flags of key, can end at a position: a function of the position, for one text, that
+ * remembers its answers. For a position whose character is not a blank, walking back from it:
+ * - E(p), "S B K? N* can end at p": S B K? ends at p (the head lookbehind), or a NAME=value with blanks ends at p and
+ *   E holds where it begins. That NAME=value lies in the word before the blanks before p: it begins at the word's start
+ *   (then E there, the same question one word back), or right after ; & | or ( inside the word (E holds there at once:
+ *   S ends there, with no blanks and no keyword).
+ * - A(p), "CMD_START can end at p": E(p), or sudo or command (as the word before the blanks before p, or after ; & | or
+ *   ( inside it), or timeout, any whitespace, and the seconds as that word, where E holds at its beginning.
+ * Each word is walked once: the positions a walk passes share its answer.
+ */
+function anchorIndex(text, key) {
+  const p = pieces(key)
+  const known = new Map()
+  const startsAt = new Map()
+  const blank = (i) => isBlankCode(text.charCodeAt(i))
+  const space = (i) => isSpaceCode(text.charCodeAt(i))
+  /** [r, w]: the start of the blanks before at, and the start of the word before those blanks. */
+  const before = (at) => {
+    let r = at
+    while (r > 0 && blank(r - 1)) r--
+    let w = r
+    if (r < at) while (w > 0 && !space(w - 1)) w--
+    return [r, w]
+  }
+  const e = (at) => {
+    const path = []
+    let cur = at
+    let val
+    for (;;) {
+      const k = known.get(cur)
+      if (k !== undefined) { val = k; break }
+      path.push(cur)
+      p.head.lastIndex = cur
+      if (p.head.test(text)) { val = true; break }
+      const [r, w] = before(cur)
+      if (r === cur || w === r) { val = false; break }
+      let inside = false
+      for (let q = w + 1; q < r && !inside; q++) inside = START_AFTER.has(text[q - 1]) && endOf(p.name, text, q) >= 0
+      if (inside) { val = true; break }
+      if (endOf(p.name, text, w) < 0) { val = false; break }
+      cur = w
+    }
+    for (const x of path) known.set(x, val)
+    return val
+  }
+  /** E at the start u of a piece that ends a word's text at r: u is the word's start w, or right after ; & | or ( in it. */
+  const eAt = (u, w) => (u === w ? e(u) : u > w && START_AFTER.has(text[u - 1]))
+  const a = (at) => {
+    if (e(at)) return true
+    const [r, w] = before(at)
+    if (r === at || w === r) return false
+    for (const [rx, len] of [[p.sudo, 4], [p.command, 7]]) if (r - len >= w && endOf(rx, text, r - len) === r && eAt(r - len, w)) return true
+    if (endOf(p.seconds, text, w) !== r) return false
+    let t = w
+    while (t > 0 && space(t - 1)) t--
+    if (t === w || t < 7 || endOf(p.timeout, text, t - 7) !== t) return false
+    let w2 = t - 7
+    while (w2 > 0 && !space(w2 - 1)) w2--
+    return eAt(t - 7, w2)
+  }
+  return (at) => {
+    let v = startsAt.get(at)
+    if (v === undefined) {
+      if (at >= text.length || space(at)) {
+        const rx = anchorAt(key)
+        rx.lastIndex = at
+        v = rx.test(text)
+      } else v = a(at)
+      startsAt.set(at, v)
+    }
+    return v
+  }
+}
+
+/**
+ * What compilePolicy keeps of a rule beyond its regular expression: { fast }, and for a fast rule with the anchor,
+ * { scan, key }. A fast rule runs on longer text (fastRuleText), and one with the anchor runs in two parts that give the
+ * same answer as its anchored expression: scan, the rule as written with the g flag, finds each place where it matches,
+ * and anchorIndex (per key: the flags i, m and u, which change what the anchor matches) says whether a command can start
+ * there. Together they match where the rule matches right after a command start, which is what the anchored expression
+ * matches. A rule's own cost then no longer multiplies with the anchor's (a fast rule that matched inside a long run of
+ * `NAME=value` was tried from every command start before it), and the anchor is worked out once per command for all
+ * rules (ruleMatches).
+ */
+function fastParts(r) {
+  const flags = r.flags ?? ''
+  if (!fastRule(r.match, flags)) return { fast: false }
+  if (r.anywhere) return { fast: true }
+  try {
+    return { fast: true, scan: new RegExp(r.match, `${flags}g`), key: [...'imu'].filter((c) => flags.includes(c)).join('') }
+  } catch {
+    return { fast: false }
+  }
+}
+
+const isHigh = (c) => c >= 0xd800 && c <= 0xdbff
+const isLow = (c) => c >= 0xdc00 && c <= 0xdfff
+/**
+ * Whether a rule matches the text. A fast rule with the anchor (scan): each place where the rule as written matches, in
+ * order, until one is a place where a command can start (anchorIndex, kept in anchors per key for the other rules of the
+ * same command). Any other rule: its one regular expression.
+ */
+function ruleMatches(r, text, anchors) {
+  if (!r.scan) return r.rx.test(text)
+  const { scan, key } = r
+  let starts = anchors.get(key)
+  if (!starts) anchors.set(key, (starts = anchorIndex(text, key)))
+  scan.lastIndex = 0
+  for (let m = scan.exec(text); m; m = scan.exec(text)) {
+    const at = m.index
+    if (starts(at)) return true
+    // On from the next character (a whole surrogate pair with the u flag, as the engine itself steps).
+    scan.lastIndex = at + (key.includes('u') && isHigh(text.charCodeAt(at)) && isLow(text.charCodeAt(at + 1)) ? 2 : 1)
+  }
+  return false
+}
+
 /**
  * Compile the owners list: { owner, hosts, branches, categories, contains }, a selector null when the entry leaves it
  * out. hosts and branches become globMatcher functions, contains lowercase strings: nothing here is a regular expression.
@@ -981,7 +1163,7 @@ export function compilePolicy(raw = {}, { dropBadOwners = false } = {}) {
     if (Object.keys(r).some((k) => !RULE_FIELDS.includes(k))) throw new Error(`policy: rules[${i}] has an unknown field (known: ${RULE_FIELDS.join(', ')})`)
     const category = r.category ?? 'custom'
     if (!names.includes(category)) throw new Error(`policy: rules[${i}].category must be one of: ${names.join(', ')}`)
-    return { category, rx: matchRx(r, `rules[${i}]`) }
+    return { category, rx: matchRx(r, `rules[${i}]`), ...fastParts(r) }
   })
   const ignore = strings('ignore').map((s, i) => regex(s, '', `ignore[${i}]`))
   const localHosts = hostPatterns(strings('localHosts'))
@@ -991,7 +1173,7 @@ export function compilePolicy(raw = {}, { dropBadOwners = false } = {}) {
   try { owners = compileOwners(raw.owners, names) } catch (e) { if (!dropBadOwners) throw e }
   const detectors = DETECTORS.filter(([k]) => !disable.includes(k))
   return {
-    detectors, rules, ignore, localHosts, prodHosts, branches, owners,
+    detectors, rules, ignore, localHosts, prodHosts, branches, owners, fastRules: rules.filter((r) => r.fast).length,
     remoteIsProd: bool('remoteIsProd', true), unknownIsProd: bool('unknownIsProd', true),
     // Counts and fixed names only: safe to print. owners only when the policy has some, so other outputs stay as they were.
     summary: { categories: detectors.length, disabled: disable.filter((d, i) => disable.indexOf(d) === i), rules: rules.length,
@@ -1088,8 +1270,9 @@ export function commandDecision(command, policy = DEFAULT_POLICY) {
 
 function decide(command, policy) {
   const { text, segs, incomplete: partial } = parseCommand(command)
-  // The policy's rules run only on text up to MAX_RULE_TEXT characters; past it they are left out.
-  const rules = text.length <= MAX_RULE_TEXT ? policy.rules : []
+  // The policy's rules run only on text up to MAX_RULE_TEXT characters, its fast ones on longer text while they are few
+  // (fastRuleText); a rule left out makes the check incomplete.
+  const rules = text.length <= MAX_RULE_TEXT ? policy.rules : text.length <= fastRuleText(policy.fastRules ?? 0) ? policy.rules.filter((r) => r.fast) : []
   const incomplete = partial || rules.length < policy.rules.length
   const owners = String(command ?? '').length <= MAX_OWNER_COMMAND ? policy.owners ?? [] : []
   // Per category hit: the hosts and protected branches its simple commands target (collected only for owners), at most
@@ -1108,7 +1291,8 @@ function decide(command, policy) {
       if (name === 'push-to-main') for (const b of protectedPushes(s, policy)) if (comparable(b) && keep(seenBranches, b)) f.branches.add(b)
     }
   }
-  for (const r of rules) if (r.rx.test(text)) at(r.category)
+  const anchors = new Map()
+  for (const r of rules) if (ruleMatches(r, text, anchors)) at(r.category)
   const categories = CATEGORIES.map(([k]) => k).filter((k) => found.has(k))
   // Part of the check was left out and nothing else asked: the part left out could have, so ask as UNCHECKED.
   if (incomplete && !categories.length) return unchecked()

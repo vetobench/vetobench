@@ -455,3 +455,156 @@ export const SLOW_RUN = 3
 
 /** Whether the check runs a pattern of this shape on its made-up commands (at most MAX_SAMPLE_LENGTH characters). */
 export const runsShape = (s) => Boolean(s) && !s.nested && !s.backref && s.repeatRun <= MAX_REPEATS && s.broadRun <= SLOW_RUN
+
+// ---- Fast rules: the ones hook run and replay run on long commands ----
+
+/** A rule source longer than this is not fast. */
+export const MAX_FAST_SOURCE = 256
+/** After a rule's one open-ended repeat, at most this many characters tried at one position (tailCost). */
+const MAX_FAST_TAIL = 12
+/** At most this many alternatives in the prefix group before a rule's literal text. */
+const MAX_PREFIX_ALTERNATIVES = 4
+
+const zeroWidth = (t) => t.type === 'assert' && t.ch !== '$' && t.min === 1 && t.max === 1
+const fixedAtom = (t) => atom(t) && t.min === t.max
+const literalChar = (t) => t.type === 'char' && t.min === 1 && t.max === 1 && t.code !== undefined && t.code < 128 && !t.set.unknown
+const onlyBlanks = (s) => !s.unknown && (s.other & NONWS) === 0 && s.w.every((x, k) => (x & ~SPACE.w[k]) === 0)
+/** A group before the literal text, such as `(?:^|[;&|]\s*)`: each alternative is assertions, then at most one character
+ * that is not a blank, then at most one repeat of blanks. Its cost at one position is the run of blanks after it, and the
+ * literal text that must follow stops that run at one place. */
+function prefixGroup(t) {
+  if (t.type !== 'group' || t.mod || t.min !== 1 || t.max !== 1 || t.body.length > MAX_PREFIX_ALTERNATIVES) return false
+  return t.body.every((seq) => {
+    let k = 0
+    while (k < seq.length && zeroWidth(seq[k])) k++
+    if (k < seq.length && fixedAtom(seq[k]) && seq[k].min === 1 && !meets(seq[k].set, SPACE)) k++
+    if (k < seq.length && atom(seq[k]) && variable(seq[k]) && onlyBlanks(seq[k].set)) k++
+    return k === seq.length
+  })
+}
+/** A path prefix before the literal text, `(?:\S*\/)?`: an optional group of one repeat of a class without blanks and a
+ * slash. At one position it reads on to the end of the word and tries the literal after each slash, so it is the rule's
+ * one costly part (see fastShape). */
+function pathGroup(t) {
+  if (t.type !== 'group' || t.mod || t.min !== 0 || t.max !== 1 || t.body.length !== 1 || t.body[0].length !== 2) return false
+  const [r, slash] = t.body[0]
+  return atom(r) && variable(r) && !meets(r.set, SPACE) && slash.type === 'char' && slash.code === 47 && slash.min === 1 && slash.max === 1
+}
+
+/** How many characters the part after the open-ended repeat can try at one position, or Infinity when it can repeat:
+ * atoms of fixed count, assertions, and groups and lookarounds of those, counted from the end. Alternatives that start
+ * with different characters cost one character each and then the longest one with what follows (only one gets past its
+ * first character); alternatives that can start alike each cost themselves and what follows. `then`: the cost of what
+ * follows the alternatives. */
+function tailCost(alts, then = 0) {
+  const seqCost = (seq) => {
+    let w = then
+    for (let k = seq.length - 1; k >= 0; k--) {
+      const t = seq[k]
+      if (t.type === 'assert' && t.min === 1 && t.max === 1) continue
+      if (t.type === 'backref' || t.mod || variable(t)) return Infinity
+      if (t.type === 'look') w += tailCost(t.body)
+      else if (t.type === 'group') for (let r = 0; r < t.max && w <= MAX_FAST_TAIL; r++) w = tailCost(t.body, w)
+      else if (atom(t)) w += t.max
+      else return Infinity
+      if (w > MAX_FAST_TAIL) return w
+    }
+    return w
+  }
+  const costs = alts.map(seqCost)
+  if (alts.length < 2) return costs[0] ?? then
+  const firsts = alts.map((s) => firstOf(s))
+  const steered = firsts.every((f, x) => !f.empty && firsts.every((g, y) => y <= x || !meets(f.set, g.set)))
+  return steered ? alts.length - 1 + Math.max(...costs) : costs.reduce((a, b) => a + b, 0)
+}
+
+/**
+ * Whether a rule is fast: its worst-case time on a text of n characters is about n times the number of places where its
+ * literal text occurs, with one scan. True only for this shape, read from the source and never run:
+ *
+ * - at most MAX_FAST_SOURCE characters, one alternative at the top, no back-reference and no group with modifiers;
+ * - first, optionally, assertions (`^`, `\b`, `\B`) and one group: a prefix of the shape `(?:^|[;&|]\s*)` (prefixGroup)
+ *   or a path prefix `(?:\S*\/)?` (pathGroup);
+ * - then literal text: two or more plain ASCII characters, the first not a blank (`psql`, `deploy\.sh`);
+ * - then any terms, of which at most one is a repeat that the next character cannot decide (the open-ended repeat, such
+ *   as `.*`): every other repeat or optional part must stop where the text that follows it cannot continue it (`\s+`
+ *   before `push`, `\S+` before `\s`), and every group before the open-ended repeat must be steered by its first
+ *   character (`(apply|destroy)`);
+ * - after the open-ended repeat, only terms of a fixed count (literals, classes, assertions, groups and lookarounds of
+ *   those), trying at most MAX_FAST_TAIL characters at one position (tailCost), so each place the repeat gives back
+ *   costs a bounded amount;
+ * - a path prefix is the costly part itself: no open-ended repeat after it, and up to the first required blank after the
+ *   literal text, no repeat but of blanks (with `.*` after it, `(?:\S*\/)?ab.*cd` takes time as the cube of the length);
+ * - lookarounds anywhere hold no repeat.
+ *
+ * So `^git\s+push\b.*\bmain\b`, `psql\b.*\b(update|delete|insert)\b`, `\bterraform\s+(apply|destroy)\b` and
+ * `(?:^|[;&|]\s*)npm\s+publish\b` are fast; `.*foo`, `\s*foo`, `.*foo.*bar`, `(a+)+b` and `kubectl\s+apply\s+.*prod`
+ * (`\s+` then `.*`: two repeats that share the blanks) are not. When in doubt, not fast. flags: the rule's (i, m, s, u).
+ */
+export const fastRule = (source, flags = '') => fastShape(source, flags) === null
+
+/** Why a rule is not fast (see fastRule), as a fixed code, or null when it is: too-long, unreadable, alternatives (a |
+ * at the top), backref, modifiers, lookaround (one that holds a repeat), prefix (a group before the literal text that
+ * is not like `(?:^|[;&|]\s*)`), no-literal (it does not start with two literal characters), group (a group before the
+ * open-ended repeat that its first character does not steer), repeats (a second open-ended repeat, or any repeat after
+ * it) or tail (too much after it). */
+export function fastShape(source, flags = '') {
+  let alts
+  const src = String(source)
+  const f = String(flags)
+  if (src.length > MAX_FAST_SOURCE) return 'too-long'
+  try {
+    if (!/^[imsu]*$/.test(f)) return 'unreadable'
+    alts = parseRegex(src, f)
+  } catch {
+    return 'unreadable'
+  }
+  if (alts.length !== 1) return 'alternatives'
+  if (anyTerm(alts, (t) => t.type === 'backref')) return 'backref'
+  if (anyTerm(alts, (t) => t.mod)) return 'modifiers'
+  if (anyTerm(alts, (t) => t.type === 'look' && anyTerm(t.body, (x) => variable(x) || x.type === 'look'))) return 'lookaround'
+  const seq = alts[0]
+  let k = 0
+  let path = false
+  while (k < seq.length && zeroWidth(seq[k])) k++
+  if (k < seq.length && seq[k].type === 'group') {
+    path = pathGroup(seq[k])
+    if (!path && !prefixGroup(seq[k])) return 'prefix'
+    k++
+    while (k < seq.length && zeroWidth(seq[k])) k++
+  }
+  let lit = 0
+  while (k + lit < seq.length && literalChar(seq[k + lit])) lit++
+  if (lit < 2 || meets(seq[k].set, SPACE)) return 'no-literal'
+  const body = seq.slice(k + lit)
+  // After a path prefix, which is the costly part, nothing may read on in the same word: up to the first required blank,
+  // only fixed terms and repeats of blanks.
+  let blank = !path
+  for (let j = 0; j < body.length; j++) {
+    const t = body[j]
+    if (t.type === 'assert' || t.type === 'look') continue
+    if (!blank) {
+      if (variable(t) && !(atom(t) && onlyBlanks(t.set))) return 'repeats'
+      if (inner(t) && tailCost(t.body) === Infinity) return 'repeats'
+      if (atom(t) && t.min >= 1 && onlyBlanks(t.set)) blank = true
+    }
+    const rest = firstOf(body, j + 1)
+    if (inner(t)) {
+      // A group before the open-ended repeat: steered by its first character, inside and out.
+      const g = groupFirst(t)
+      if ((t.max > 1 && g.empty) || !deterministic(t.body, t.max > 1 ? union(g.set, rest.set) : rest.set) ||
+        (variable(t) && meets(g.set, rest.set))) return 'group'
+      continue
+    }
+    if (!variable(t)) continue
+    // A repeat the next character decides (or the last term), or else the one open-ended repeat: after it, fixed terms
+    // only, and few of them.
+    const after = body.slice(j + 1)
+    if (!rest.empty && !meets(t.set, rest.set)) continue
+    if (rest.empty && after.every((x) => x.type === 'assert' || x.type === 'look')) continue
+    if (path) return 'repeats'
+    const cost = tailCost([after])
+    return cost === Infinity ? 'repeats' : cost > MAX_FAST_TAIL ? 'tail' : null
+  }
+  return null
+}

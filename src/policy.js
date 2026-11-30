@@ -4,8 +4,8 @@
 // to entries of the file (rules[3], owners[1]), never a rule, a pattern, a host, a branch or a command. It only reads the
 // file. Local only: nothing here touches the network or starts a program.
 import { resolve } from 'node:path'
-import { BUILT_IN, CATEGORIES, MAX_CONTAINS, MAX_OWNER_PATTERNS, MAX_OWNERS, UNCHECKED, askDecision, commandDecision, compilePolicy,
-  readPolicyFile } from './replay.js'
+import { BUILT_IN, CATEGORIES, MAX_CONTAINS, MAX_FAST_RULES, MAX_OWNER_PATTERNS, MAX_OWNERS, MAX_RULE_TEXT, UNCHECKED, askDecision,
+  commandDecision, compilePolicy, fastRuleText, readPolicyFile } from './replay.js'
 import { MAX_REPEATS, SLOW_RUN, regexShape, runsShape } from './regex-shape.js'
 
 export { regexShape }
@@ -311,8 +311,8 @@ const ENGINE_TEXT = 'cannot run in the regular expression engine (too long or to
   'checks, as a command vetobench could not check'
 
 /**
- * The check's work budget, in estimated milliseconds on the machine its weights were measured on (an Apple M3 Ultra, Node
- * 25): a pattern the check runs costs RUN_COST[kind][r] for REFERENCE_COMMANDS made-up commands (scaled to the number it
+ * The check's work budget, in estimated milliseconds on the machine its weights were timed on: a pattern the check runs
+ * costs RUN_COST[kind][r] for REFERENCE_COMMANDS made-up commands (scaled to the number it
  * has), where r is its longest run of repeats that can share text (repeatRun, at most one more than its run of broad
  * ones). A pattern that would go past the budget is not run, like a slow shape; the ones after it still run if they fit.
  * The weights are fixed numbers, never timed, so the same file gives the same findings on every machine. Unanchored:
@@ -407,7 +407,7 @@ function costFindings(raw, policy) {
 const NEVER = /(?!)/
 /** The policy as the made-up commands run it: the rules and ignore patterns left out match nothing, at the same indexes. */
 const runnable = (policy, { skipRules, skipIgnore }) => (!skipRules.size && !skipIgnore.size ? policy : {
-  ...policy, rules: policy.rules.map((r, i) => (skipRules.has(i) ? { ...r, rx: NEVER } : r)),
+  ...policy, rules: policy.rules.map((r, i) => (skipRules.has(i) ? { category: r.category, rx: NEVER, fast: r.fast } : r)),
   ignore: policy.ignore.map((rx, i) => (skipIgnore.has(i) ? NEVER : rx)) })
 
 const list = (v) => (Array.isArray(v) ? v : null)
@@ -467,6 +467,37 @@ function ownerFindings(raw, policy, rows, broken) {
   return out
 }
 
+const kib = (n) => `${num(n / 1024)} KiB`
+const SHORT_ONLY_TEXT = `runs only on commands of up to ${kib(MAX_RULE_TEXT)}: on a longer one the hook asks "Command vetobench could not ` +
+  'check" unless something else asks; to run it on longer commands, start it with literal text and use at most one open-ended repeat'
+
+/**
+ * Which rules run on long commands (more than MAX_RULE_TEXT characters, heredoc bodies cut out): { out, long }. A fast
+ * rule (literal text first, at most one open-ended repeat: fastRule) runs on up to fastRuleText(count) characters, where
+ * count is how many fast rules the policy has; the others on up to MAX_RULE_TEXT. long: null without rules, else
+ * { limit, rules, fast, shortOnly: { ref, refs } }, limit being the longest command its rules run on. Each rule that
+ * runs only on short commands is a note; so is a policy with more fast rules than the last tier allows, whose rules then
+ * all do.
+ */
+function longFindings(policy) {
+  const out = []
+  const n = policy.rules.length
+  if (!n) return { out, long: null }
+  const fast = policy.fastRules
+  const limit = fast ? fastRuleText(fast) : MAX_RULE_TEXT
+  if (fast && limit === MAX_RULE_TEXT) {
+    out.push(finding('long', 'note', 'rules', 'too-many-fast-rules', `${num(fast)} rules could run on longer commands, more than ` +
+      `${num(MAX_FAST_RULES)}: so every rule runs only on commands of up to ${kib(MAX_RULE_TEXT)}`))
+  }
+  const shortOnly = []
+  policy.rules.forEach((r, i) => {
+    if (r.fast) return
+    shortOnly.push(`rules[${i}]`)
+    out.push(finding('long', 'note', `rules[${i}]`, 'short-commands-only', SHORT_ONLY_TEXT))
+  })
+  return { out, long: { limit, rules: n, fast, shortOnly: { ref: capRefs(shortOnly, JSON_REFS), refs: shortOnly.length } } }
+}
+
 /** At most JSON_REFS findings of one section and code: { findings, omitted: [{ section, code, level, count }] }. */
 function capFindings(all) {
   const findings = []
@@ -498,7 +529,8 @@ const notRunRefs = (field, set) => {
 
 /**
  * Check a parsed policy file (any JSON value) as replay and hook run would use it. Returns { pass, loaded, error,
- * ownersDropped, problems, warnings, notes, summary, notRun, coverage, harmless, findings, findingsOmitted }. loaded is
+ * ownersDropped, problems, warnings, notes, summary, notRun, longCommands, coverage, harmless, findings, findingsOmitted }
+ * (longCommands: which rules run on long commands, see longFindings; null without rules). loaded is
  * false when the file cannot be used at all; ownersDropped when only its owners are bad (hook run then drops them and
  * still asks). pass is false then, when a rule or ignore pattern cannot run in the engine, when an ignore pattern
  * silences a made-up command of a category that is on, and when an ignore pattern the check did not run could. notRun:
@@ -533,7 +565,7 @@ export function checkPolicy(raw, { error: readError = null } = {}) {
   }
   if (!policy) {
     findings.push(finding('load', 'fail', null, 'unusable', error))
-    return result({ summary: null, notRun: null, coverage: [], harmless: [] })
+    return result({ summary: null, notRun: null, longCommands: null, coverage: [], harmless: [] })
   }
   if (ownersDropped) {
     findings.push(finding('load', 'fail', 'owners', 'owners-dropped', `${error}: replay and hook install refuse the file, and hook run drops ` +
@@ -548,8 +580,11 @@ export function checkPolicy(raw, { error: readError = null } = {}) {
   const rulesLeft = notRunRefs('rules', cost.skipRules)
   const ignoreLeft = notRunRefs('ignore', cost.skipIgnore)
   const rows = coverage(run, raw, ignoreLeft.refs)
+  const long = longFindings(policy)
+  for (const f of long.out) findings.push(f)
   if (!ownersDropped) for (const f of ownerFindings(raw, policy, rows, cost.broken.rules)) findings.push(f)
-  return result({ summary, notRun: { rules: rulesLeft.shown, ignore: ignoreLeft.shown }, coverage: rows, harmless: harmlessRows(run) })
+  return result({ summary, notRun: { rules: rulesLeft.shown, ignore: ignoreLeft.shown }, longCommands: long.long, coverage: rows,
+    harmless: harmlessRows(run) })
 }
 
 /** Check a policy file on disk. A file that cannot be read or is not JSON is a result with loaded false, not a throw. */
@@ -652,6 +687,16 @@ export function renderPolicyCheck(r, version) {
   lines.push('', cost.length ? 'Cost (pattern shapes that make the hook slow on long commands; nothing is timed):'
     : broken ? 'Cost: nothing to flag in the patterns that can run; the ones that cannot are named above.' : 'Cost: no slow pattern shapes found.')
   if (cost.length) push(block('cost'))
+  const l = r.longCommands
+  if (l) {
+    const long = section('long')
+    const short = kib(MAX_RULE_TEXT)
+    const head = !l.fast || l.limit === MAX_RULE_TEXT ? `Long commands: every rule runs only on commands of up to ${short}`
+      : !l.shortOnly.refs ? `Long commands: every rule runs on commands of up to ${kib(l.limit)}`
+        : `Long commands: ${num(l.fast)} of ${plural(l.rules, 'rule')} run on commands of up to ${kib(l.limit)}, the others on up to ${short}`
+    lines.push('', `${head} (heredoc bodies cut out)${long.length ? ':' : '.'}`)
+    if (long.length) push(block('long'))
+  }
   if (s.owners && !r.ownersDropped) {
     const own = section('owners')
     lines.push('', own.length ? `Owners (${plural(s.owners, 'entry', 'entries')}):` : `Owners: ${plural(s.owners, 'entry', 'entries')}, nothing to flag.`)

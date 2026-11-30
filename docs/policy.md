@@ -11,6 +11,7 @@
 - **Whether it still asks.** It runs made-up risky commands through the policy, one or more per built-in category, and says for each category whether the policy still asks, and if not, why: switched off, silenced by `ignore[0]`, the made-up remote host counted as local by `localHosts[1]`, and so on.
 - **Whether harmless commands stay silent.** A few made-up harmless commands (a listing, `git status`, the tests, a plan, a write to a local database) should not ask. If one does, it names the rule or pattern that makes it ask.
 - **Shapes that slow the hook down**: rules that start with a scan such as `.*`, many rules or ignore patterns, repeats inside repeats, back-references, many repeats, or several broad ones in a row (`.*.*.*`). The check does not run the shapes it reads as slow on its made-up commands, and says what it could therefore not tell.
+- **Which rules run on long commands.** A fast rule (literal text first, at most one open-ended repeat) runs on commands longer than 4 KiB; any other rule is left out there, and the hook asks about such a command as one it could not check unless something else asks.
 - **Owners entries that can never match**, never win, share a label, or sit near a limit.
 
 It only reads the file. Like the rest of vetobench, it prints fixed labels, counts and references to entries of the file (`rules[3]`, `owners[1].branches`), never a rule, a pattern, a host, a branch, a `contains` string or a command, and it sends nothing anywhere.
@@ -49,7 +50,7 @@ Example, with a synthetic policy:
 ```
 
 ```
-vetobench 0.4.0 policy check: 1 problem, 3 warnings
+vetobench 0.4.0 policy check: 1 problem, 3 warnings, 1 note
 Policy: 11 of 12 built-in categories on, 3 rules of your own, 1 ignore pattern, 0 local and 1 production host pattern(s), 1 protected branch pattern, 2 owners entries.
 Off: Pull request merge.
 
@@ -72,6 +73,9 @@ Harmless made-up commands: 10 of 11 stay silent:
 
 Cost (pattern shapes that make the hook slow on long commands; nothing is timed):
   warn  rules[0]  starts with a scan (such as .*, \s* or [^;]*), which reads on from every command start: put literal text first, such as the program name
+
+Long commands: 2 of 3 rules run on commands of up to 16 KiB, the others on up to 4 KiB (heredoc bodies cut out):
+  note  rules[0]  runs only on commands of up to 4 KiB: on a longer one the hook asks "Command vetobench could not check" unless something else asks; to run it on longer commands, start it with literal text and use at most one open-ended repeat
 
 Owners (2 entries):
   warn  owners[0].branches  branches select pushes to a protected branch only, and its categories leave push-to-main out: it never matches
@@ -150,6 +154,19 @@ The made-up commands run every rule and `ignore` pattern but these: one the engi
 - **A rule left out** could make a harmless command ask, so the harmless line names it (`rules[0] not run: cannot tell`). That is a warning: a rule only adds asks, so no category the rows above show as asking stops asking.
 - **An `ignore` pattern left out** could silence any made-up command that asks, so every such command is `cannot tell: ignore[i] was not run, and could silence it` (`?`), a problem. Simplify the pattern, or split it into ones the check can run, and check again.
 
+### Long commands
+
+`hook run` and `replay` run your rules only on commands of up to 4 KiB (heredoc bodies cut out), as a regular expression cannot be stopped once it runs. A fast rule runs on longer ones: its shape bounds its cost (see [docs/hook.md](hook.md) and METHODOLOGY.md, "Keep your rules simple"). In short, it starts with literal text (after `^`, `\b`, a `(?:^|[;&|]\s*)` prefix or a `(?:\S*/)?` path prefix), has at most one open-ended repeat such as `.*`, every other repeat stops where the next character cannot continue it, and after the open-ended repeat comes only a short fixed part. Fast rules run on up to 16 KiB when the policy has at most 4 of them, and on up to 8 KiB when it has at most 20.
+
+On a command longer than a rule runs on, the rule is left out, and the hook asks about the command as one vetobench could not check unless something else asks. So the check lists:
+
+| Finding | Level | When |
+|---|---|---|
+| runs only on commands of up to 4 KiB | note | The rule is not fast. To run it on longer commands, start it with literal text such as the program name and keep one open-ended repeat: `psql\b.*\b(update\|delete)\b`, not `.*psql.*update` or `psql.*update.*where` |
+| N rules could run on longer commands | note | More than 20 rules are fast: then every rule runs only on commands of up to 4 KiB |
+
+The line above them says how many rules run on long commands, and on how long ones.
+
 ### Owners
 
 For each `owners` entry, given the rest of the policy:
@@ -166,7 +183,7 @@ For each `owners` entry, given the rest of the policy:
 
 ### JSON
 
-`--json` prints `{"vetobench": "<version>", "policyCheck": {…}}` with, in this order: `pass`, `loaded`, `error` (the fixed error text, or null), `ownersDropped`, `problems`, `warnings`, `notes`, `summary` (`builtIn`, `categories`, `disabled`, `rules`, `ignore`, `localHosts`, `prodHosts`, `branches`, `remoteIsProd`, `unknownIsProd`, `owners`), `notRun` (`rules` and `ignore`, each `{ref, refs}`: the patterns left out of the made-up commands), `coverage` (one object per built-in category: `category`, `level`, `samples`, `asks`, `reasons` as `{code, ref, refs, samples}`, `text`), `harmless` (one per harmless command: `sample`, `level`, `asks`, `reasons` as `{code, ref, refs}`, `text`), `findings` (`section`: `load`, `cost` or `owners`; `level`, `ref`, `code`, `text`) and `findingsOmitted` (`{section, code, level, count}` for each kind of finding past the first 50, which `findings` leaves out; usually empty). A `ref` names at most 50 entries (`ignore[0], …, ignore[49] and 950 more`), or is null, and `refs` is how many there are in all. A level is `fail`, `?`, `warn`, `note`, `off` or `ok`. When the file cannot be used, `summary` and `notRun` are null and `coverage` and `harmless` are empty.
+`--json` prints `{"vetobench": "<version>", "policyCheck": {…}}` with, in this order: `pass`, `loaded`, `error` (the fixed error text, or null), `ownersDropped`, `problems`, `warnings`, `notes`, `summary` (`builtIn`, `categories`, `disabled`, `rules`, `ignore`, `localHosts`, `prodHosts`, `branches`, `remoteIsProd`, `unknownIsProd`, `owners`), `notRun` (`rules` and `ignore`, each `{ref, refs}`: the patterns left out of the made-up commands), `longCommands` (null without rules; else `limit`, the longest command in characters any rule runs on, `rules`, `fast`, the number of fast rules, and `shortOnly`, `{ref, refs}`: the rules that run only on commands of up to 4 KiB), `coverage` (one object per built-in category: `category`, `level`, `samples`, `asks`, `reasons` as `{code, ref, refs, samples}`, `text`), `harmless` (one per harmless command: `sample`, `level`, `asks`, `reasons` as `{code, ref, refs}`, `text`), `findings` (`section`: `load`, `cost`, `long` or `owners`; `level`, `ref`, `code`, `text`) and `findingsOmitted` (`{section, code, level, count}` for each kind of finding past the first 50, which `findings` leaves out; usually empty). A `ref` names at most 50 entries (`ignore[0], …, ignore[49] and 950 more`), or is null, and `refs` is how many there are in all. A level is `fail`, `?`, `warn`, `note`, `off` or `ok`. When the file cannot be used, `summary`, `notRun` and `longCommands` are null and `coverage` and `harmless` are empty.
 
 ## Limits
 
