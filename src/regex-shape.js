@@ -424,29 +424,56 @@ function longestRun(alts, counts, groups) {
   return best
 }
 
-// ---- Long commands: how the time can grow with the command's length ----
+// ---- Long commands: how much work a pattern can take on a crafted command ----
 //
-// On a command with no match, a backtracking engine tries every way the pattern's repeats can split the text. One repeat
-// that reads on (`.*`) from each place the pattern is tried costs about the length of the text there; each further
-// repeat that can share that text (`\S*\S*`, or `.*bar.*` where `.*` can also read `bar`) multiplies it by the length
-// again. And the places it is tried add one more factor when the text one try reads can hold the start of another: a
-// rule is tried after each command start (`;`, `&`, `|`, `(`, a line break), an `ignore` pattern or an `anywhere` rule at
-// every position. Two repeats that share text and a text that holds further starts make the time grow as the cube of
-// the length (`foo\S*\S*bar` on `;foo;foo;…`), three repeats at least as the cube from one start (`a*a*a*b`).
+// On a command it does not match, a backtracking engine tries every way the pattern's repeats can split the text. This
+// estimates how many ways (steps) there are on a crafted command at the hook's limit, n characters (a rule runs on up to
+// 4 KiB, an ignore pattern on up to 32 KiB), as a power of two:
+// - A run: repeats that can match the same text, side by side or apart only by required text that they can also match
+//   (`\S*\S*`, `a*a*a*`, `foo.*bar.*baz`); x is the set of characters they all match (a repeated group must still fit in
+//   it). An unbounded repeat can stop at about n places (n / u for a group whose rounds take at least u characters), a
+//   bounded one at max - min + 1, and k unbounded ones split a text in about n^k / k! ways. Required text between two of
+//   them leaves as many places as a text can hold copies of it: n / its period.
+// - Tries: a rule is tried again after each command start (`;`, `&`, `|`, `(`, a line break), an ignore pattern or an
+//   anywhere rule at every position. When the run's text can hold the pattern's start (each required character before
+//   the run, and for a rule a command start), every try reads on over the same text: one more factor of n / the period
+//   of that start, counted with the others in the factorial. A `^` at the start of every alternative (without the m flag)
+//   leaves one try; with it, tries start after line breaks only. Texts that must recur this way (the start, the text
+//   between repeats) and share no character take separate places, so each fits fewer times. A rule that begins with an
+//   assignment (`x=`) is read behind the anchor hook run puts before it, whose own repeats can share its text.
+// - Something after the run must be able to fail. Where the rest of the pattern can match nothing (`foo.*` at the end),
+//   reaching it is a match, so the repeats there and after it multiply nothing.
+// - Each optional part right after the run, before anything that can fail (`a+b*c*Q`), is tried again at every place the
+//   run gives back, at a few steps each. The run's innermost repeat costs more per step when it is a group with
+//   alternatives or repeats inside, or a counted repeat ({n,m}).
+// It reads the source and never runs it: a heuristic, calibrated on measured shapes, that names shapes known to be slow.
+// The engine's own shortcuts make a step cost more or less from one shape to another, so it is right to within a few
+// powers of two at best.
 
-/** A repeat that can read on for long: unbounded, or more than LONG_REPEAT characters. */
-const LONG_REPEAT = 64
-const longRepeat = (t) => atom(t) && t.max > LONG_REPEAT
 /** The characters after which a command can start: a line break, `;`, `&`, `|` and `(` (also the one of `$(`). */
 const START_CHARS = mk(ranges([10, 10], [38, 38], [40, 40], [59, 59], [124, 124]), 0)
-/** At most this many required characters between two repeats, and a run of repeats can still share text across them
- * (`foo.*bar.*baz`: three). Longer literal text between them makes each try rarer. */
-export const SHORT_GAP = 8
 /** The characters two sets both match. A set not read exactly matches everything. */
 const intersect = (a, b) => (a.unknown ? b : b.unknown ? a
   : mk([a.w[0] & b.w[0], a.w[1] & b.w[1], a.w[2] & b.w[2], a.w[3] & b.w[3]], a.other & b.other, a.named && b.named))
-/** Runs followed at once, per sequence: past this many, the ones with the fewest repeats are dropped. */
+/** Whether every character of b is in a, when both are read exactly and b is ASCII only (otherwise: no). */
+const covers = (a, b) => !a.unknown && !b.unknown && b.other === 0 && b.w.every((x, i) => (x & ~a.w[i]) === 0)
+/** Runs followed at once, per sequence: past this many, the ones with the lowest estimate so far are dropped. */
 const MAX_OPEN_RUNS = 16
+/** Sets kept per run for the text before it and between its repeats: past this many, the oldest are dropped, which can
+ * only make the estimate larger. */
+const MAX_KEPT = 32
+/** Texts that must recur in a run (see record): with more than this many, they are not counted as taking separate places. */
+const MAX_SPACERS = 8
+/** log2 of how much more a round of a group with alternatives or repeats inside costs than one character of a class
+ * (measured: `(?:a|b)+Q` against `[ab]+Q`). */
+const GROUP_COST = 2
+/** The same for a counted repeat ({n,m}) (measured: `a{0,20}a{0,20}a{0,20}Q`). */
+const COUNTED_COST = 1.4
+/** Steps an optional part after a run costs at each place the run gives back (measured: `a+b*Q` against `a+Q`). */
+const AFTER_COST = 4
+/** The hook's limits: rules run on up to `rule` characters, ignore patterns on up to `ignore` (MAX_RULE_TEXT and
+ * MAX_IGNORE_TEXT in replay.js). policy.js passes them, with the anchor hook run puts before each rule. */
+const LENGTHS = { rule: 4096, ignore: 32 * 1024 }
 /** Every character the terms of a list of alternatives can match (a back-reference: any). */
 function charsOf(alts) {
   let set = EMPTY
@@ -460,122 +487,254 @@ function charsOf(alts) {
   return set
 }
 
+/** The fewest characters a list of alternatives can match. */
+function minLength(alts) {
+  let best = Infinity
+  for (const seq of alts) {
+    let n = 0
+    for (const t of seq) {
+      if (t.type === 'group') n += t.min * minLength(t.body)
+      else if (atom(t)) n += t.min
+    }
+    best = Math.min(best, n)
+  }
+  return best === Infinity ? 0 : best
+}
+/** Whether a list of alternatives can match a nonempty text of characters of x only: one of them whose every required
+ * term can (lookarounds, assertions and back-references are taken to allow it). */
+const usable = (alts, x) => alts.some((seq) => seq.some((t) => t.min > 0 || variable(t)) && seq.every((t) => t.min === 0 ||
+  t.type === 'assert' || t.type === 'look' || t.type === 'backref' || (t.type === 'group' ? usable(t.body, x) : meets(t.set, x))))
+/** A term the engine can pass over without reading anything or testing anything: optional, or a group with an alternative
+ * of such terms only. */
+const optional = (t) => t.min === 0 || (t.type === 'group' && t.body.some((s) => s.every(optional)))
+/** The smallest shift q at which a text made of these sets, in order, can repeat (each set meets the one q after it). */
+function period(sets) {
+  for (let q = 1; q < sets.length; q++) {
+    let ok = true
+    for (let j = 0; ok && j + q < sets.length; j++) ok = meets(sets[j], sets[j + q])
+    if (ok) return q
+  }
+  return Math.max(1, sets.length)
+}
+/** log2(k!), from a table that grows as needed. */
+const FACTORIALS = [0]
+const log2Factorial = (k) => {
+  while (FACTORIALS.length <= k) FACTORIALS.push(FACTORIALS[FACTORIALS.length - 1] + Math.log2(FACTORIALS.length))
+  return FACTORIALS[k]
+}
+const kept = (list, more) => {
+  const all = list.concat(more)
+  return all.length > MAX_KEPT ? all.slice(all.length - MAX_KEPT) : all
+}
+
+const NAME_START = mk(ranges([65, 90], [95, 95], [97, 122]), 0)
+const NAME_CHAR = mk(ranges([48, 57], [65, 90], [95, 95], [97, 122]), 0)
+const EQUALS = mk(ranges([61, 61]), 0)
 /**
- * The growth of a pattern's time with the length of a command it does not match: { shared, spread, chain }, each
- * { rule, unanchored }: for a rule tried after command starts, and for an ignore pattern or an anywhere rule tried at
- * every position.
- * - shared and spread: the highest power of the length a run of long repeats that can share text gives (degree): one per
- *   repeat of the run, plus one when the text the run shares can hold the pattern's first character and, for a rule, a
- *   command start (so the run, tried from each start, reads on over the next ones). A `^` at the start of every
- *   alternative (without the m flag) leaves a rule one place to start. shared: runs of repeats side by side, nothing
- *   required between them (`\S*\S*`, `a*a*a*`); spread: runs whose repeats are kept apart only by at most SHORT_GAP
- *   required characters that they can also match (`.*bar.*`).
- * - chain: the longest chain of optional repeats right after a long repeat that can start again at many places (as
- *   above, with that repeat alone), before something that can fail (`a+b*c*d*Q`): the engine tries the chain again at
- *   every character that repeat gives back.
+ * Whether a rule begins with an assignment (`NAME=`, as `x=` or `\w+=` do): hook run's anchor passes over assignments
+ * before a command (`A=1 B=2 cmd`), so its own repeat of them can then share the rule's text. Read on the characters,
+ * classes and escapes at the start of each alternative: name characters, then a required `=` (alone or in a small class).
  */
-function lengthGrowth(alts, flags) {
-  let first = EMPTY
-  for (const seq of alts) first = union(first, firstOf(seq).set)
-  const caret = !flags.includes('m') && alts.every((seq) => {
+function assignmentFirst(alts) {
+  return alts.some((seq) => {
+    let name = 0
+    for (const t of seq) {
+      if (t.type === 'assert' || t.type === 'look') continue
+      if (!atom(t)) return false
+      if (name > 0 && t.min > 0 && meets(t.set, EQUALS) && !t.set.unknown && size(t.set) <= 4) return true
+      if (!meets(t.set, name === 0 ? NAME_START : NAME_CHAR)) return false
+      name += 1
+    }
+    return false
+  })
+}
+
+/**
+ * The work a pattern can take on a crafted command it does not match, at the hook's limits, as log2 of steps:
+ * { rule, anywhere, ignore }, each { steps, shared, chain }: a rule tried after command starts on up to hook.rule
+ * characters, an anywhere rule tried at every position on as many, an ignore pattern at every position on up to
+ * hook.ignore. steps: the largest estimate of a run (see above); shared: the largest without the optional parts after
+ * runs; chain: how many optional parts the run of the largest estimate has. wrapped: the alternatives of the rule as
+ * hook run tests it, behind the anchor (hook.anchor), whose own repeats (blanks, NAME=value) can share text with the
+ * rule's; without it, a rule is read on its own.
+ */
+function lengthGrowth(alts, flags, hook, wrapped) {
+  const multiline = flags.includes('m')
+  const caret = alts.every((seq) => {
     const t = seq.find((x) => x.type !== 'look')
     return t?.type === 'assert' && t.ch === '^'
   })
-  const crossRule = (x) => !caret && meets(x, first) && meets(x, START_CHARS)
-  const crossAny = (x) => meets(x, first)
-  const out = { shared: { rule: 0, unanchored: 0 }, spread: { rule: 0, unanchored: 0 }, chain: { rule: 0, unanchored: 0 } }
-  const record = (d, k, x) => {
-    d.rule = Math.max(d.rule, k + (crossRule(x) ? 1 : 0))
-    d.unanchored = Math.max(d.unanchored, k + (crossAny(x) ? 1 : 0))
+  const lengths = hook
+  const RULE = ['rule', hook.rule, true]
+  const OTHERS = [['anywhere', hook.rule, false], ['ignore', hook.ignore, false]]
+  /** The kinds the runs of the walk under way are recorded for. */
+  let kinds = wrapped ? OTHERS : [RULE, ...OTHERS]
+  const out = {}
+  for (const kind of ['rule', 'anywhere', 'ignore']) out[kind] = { steps: 0, shared: 0, chain: 0 }
+  /** Whether the tries of the pattern can start inside the run's text: then they all read on over it. */
+  const restarts = (r, anchored) => {
+    if (r.once || (caret && !multiline)) return false
+    if (caret && !has(r.x, 10)) return false
+    if (anchored && !meets(r.x, START_CHARS)) return false
+    return r.pre.every((s) => meets(s, r.x))
   }
-  const trim = (runs) => {
-    if (runs.length <= MAX_OPEN_RUNS) return runs
-    return [...runs].sort((a, b) => b.k - a.k).slice(0, MAX_OPEN_RUNS)
+  const record = (r) => {
+    for (const [kind, n, anchored] of kinds) {
+      const log = Math.log2(n)
+      const again = restarts(r, anchored)
+      let bits = r.unbounded * log - r.unboundedRound + (n === lengths.rule ? r.boundedRule : r.boundedIgnore) - r.apart -
+        log2Factorial(r.unbounded + (again ? 1 : 0)) + (r.heavy ? GROUP_COST : 0) + (r.counted ? COUNTED_COST : 0)
+      if (again) bits += log - Math.log2(anchored ? r.preRulePeriod : r.prePeriod)
+      // No repeat that reads on and no tries inside the text: as many tries as stretches of the run's longest text fit.
+      else if (r.unbounded === 0 && !r.once) bits += Math.max(0, log - Math.log2(r.span + r.pre.length + 1))
+      // Texts that must recur (the start of each try, the text between two repeats) and share no character take
+      // separate places: k of them fit n / k times less often each.
+      const spacers = again ? [...r.spacers, anchored ? r.preRuleChars : r.preChars] : r.spacers
+      if (spacers.length > 1 && spacers.length <= MAX_SPACERS && spacers.every((a, i) => spacers.every((b, j) => j <= i || !meets(a, b)))) {
+        bits -= spacers.length * Math.log2(spacers.length)
+      }
+      const o = out[kind]
+      const steps = bits + Math.log2(1 + AFTER_COST * r.after)
+      if (bits > o.shared) o.shared = bits
+      if (steps > o.steps) { o.steps = steps; o.chain = r.after }
+    }
   }
-  /** Walk a sequence from the runs open before it; returns the runs open after it. gapMax: 0 for shared, SHORT_GAP for spread. */
-  const walk = (seq, runs, gapMax, d) => {
-    let open = runs
-    for (const t of seq) {
-      if (t.type === 'look') { for (const s of t.body) walk(s, [], gapMax, d); continue }
-      if (t.type === 'assert' || t.type === 'backref') continue
-      if (t.type === 'group') {
-        let after = []
-        for (const s of t.body) after = after.concat(walk(s, open, gapMax, d))
-        open = trim(t.min === 0 ? open.concat(after) : after)
+  /** What a repeat adds to a run (read once per term). */
+  const repeats = new Map()
+  const repeatOf = (t) => {
+    if (repeats.has(t)) return repeats.get(t)
+    const round = t.type === 'group' ? Math.max(1, minLength(t.body)) : 1
+    const heavy = t.type === 'group' && (t.body.length > 1 || anyTerm(t.body, variable))
+    const ways = t.max - t.min + 1
+    const a = t.max === Infinity
+      ? { unbounded: 1, unboundedRound: Math.log2(round), boundedRule: 0, boundedIgnore: 0, span: 0, heavy, counted: false }
+      : { unbounded: 0, unboundedRound: 0, boundedRule: Math.log2(Math.min(ways, lengths.rule / round)),
+        boundedIgnore: Math.log2(Math.min(ways, lengths.ignore / round)), span: t.max * round, heavy, counted: t.max > 1 }
+    repeats.set(t, a)
+    return a
+  }
+  const unionOf = (sets) => sets.reduce(union, EMPTY)
+  // heavy and counted: of the run's last repeat, the innermost loop, which takes most of the steps.
+  const open = (t, x, ctx) => ({ ...repeatOf(t), x, groups: t.type === 'group' ? [t.body] : [], apart: 0, between: [], gap: [], spacers: [],
+    after: 0, failed: false, once: ctx.once, pre: ctx.pre, prePeriod: period(ctx.pre), preRulePeriod: period([START_CHARS, ...ctx.pre]),
+    preChars: unionOf(ctx.pre), preRuleChars: union(START_CHARS, unionOf(ctx.pre)) })
+  /** A run with t as one more of its repeats (set: the characters t can match), or null when they share no text: x, the
+   * text between them, and every repeated group of the run must still fit in the characters they all match. */
+  const join = (r, t, set) => {
+    const x = intersect(r.x, set)
+    if (!meets(x, x) || !r.between.every((s) => meets(s, x)) || !r.gap.every((s) => meets(s, x))) return null
+    if (t.type === 'group' && !usable(t.body, x)) return null
+    if (x !== r.x && !r.groups.every((body) => usable(body, x))) return null
+    const a = repeatOf(t)
+    return { ...r, x, unbounded: r.unbounded + a.unbounded, unboundedRound: r.unboundedRound + a.unboundedRound,
+      boundedRule: r.boundedRule + a.boundedRule, boundedIgnore: r.boundedIgnore + a.boundedIgnore, span: Math.min(r.span + a.span, lengths.ignore),
+      heavy: a.heavy, counted: a.counted, groups: t.type === 'group' ? kept(r.groups, [t.body]) : r.groups,
+      apart: r.apart + (r.gap.length ? Math.log2(period(r.gap)) : 0), between: kept(r.between, r.gap),
+      spacers: r.gap.length && r.spacers.length <= MAX_SPACERS ? r.spacers.concat([unionOf(r.gap)]) : r.spacers, gap: [], after: 0, failed: false }
+  }
+  /** A run past a term that is not one of its repeats: required text (set, min times), or an optional part it passes over,
+   * which the engine tries at every place the run gives back until something there can fail. */
+  const pass = (r, t, set) => ({ ...r, gap: t.min > 0 ? kept(r.gap, new Array(Math.min(t.min, MAX_KEPT)).fill(set)) : r.gap,
+    after: r.after + (t.min === 0 && !r.failed ? 1 : 0), failed: r.failed || (t.min > 0 && !covers(set, r.x)) })
+  const rank = (r) => r.unbounded * 16 - r.unboundedRound + r.boundedIgnore - r.apart + (r.heavy ? GROUP_COST : 0) + Math.log2(1 + AFTER_COST * r.after)
+  const trim = (runs) => (runs.length <= MAX_OPEN_RUNS ? runs : [...runs].sort((a, b) => rank(b) - rank(a)).slice(0, MAX_OPEN_RUNS))
+  /**
+   * Walk a sequence from the runs open before it; returns the runs open after it. ctx: pre, the required sets before it;
+   * end, whether what follows it can match nothing (then past its last required term a match is certain); once, whether
+   * it is tried at one place only.
+   */
+  const walk = (seq, runs, ctx) => {
+    let cut = seq.length
+    if (ctx.end) while (cut > 0 && optional(seq[cut - 1])) cut--
+    let live = runs
+    let { pre } = ctx
+    for (let k = 0; k < seq.length; k++) {
+      const t = seq[k]
+      if (k >= cut) {
+        // A match is certain here: the runs end, and the parts left are tried once, from here.
+        if (inner(t)) for (const s of t.body) walk(s, [], { pre: [], end: true, once: true })
         continue
       }
-      if (longRepeat(t)) {
-        const next = [{ k: 1, x: t.set, gap: 0 }]
-        for (const r of open) {
-          if (meets(t.set, r.x)) next.push({ k: r.k + 1, x: intersect(r.x, t.set), gap: 0 })
-          else if (t.min === 0) next.push(r) // it can match nothing: the run goes on past it
-        }
-        for (const r of next) if (r.k > 1) record(d, r.k, r.x)
-        open = trim(next)
-      } else if (t.min >= 1) {
-        open = open.filter((r) => r.gap + t.min <= gapMax && meets(t.set ?? ALL, r.x)).map((r) => ({ ...r, gap: r.gap + t.min }))
+      if (t.type === 'assert' || t.type === 'backref') { for (const r of live) record(r); continue }
+      if (t.type === 'look') {
+        // Tried where the pattern got to: after the same required text.
+        for (const r of live) record(r)
+        for (const s of t.body) walk(s, [], { pre, end: true, once: ctx.once })
+        continue
       }
+      if (t.type === 'group') {
+        const set = charsOf(t.body)
+        let next = []
+        // Once through its alternatives, then, repeated, as a repeat of its own.
+        const end = ctx.end && k + 1 >= cut && t.min <= 1
+        for (const s of t.body) next = next.concat(walk(s, live, { pre, end, once: ctx.once }))
+        if (t.min === 0) next = next.concat(live.map((r) => pass(r, t, set)))
+        if (variable(t) && t.max > 1) {
+          for (const r of live) {
+            const j = join(r, t, set)
+            if (j) next.push(j)
+          }
+          next.push(open(t, set, { pre, once: ctx.once }))
+        }
+        live = trim(next)
+        continue
+      }
+      const next = []
+      for (const r of live) {
+        if (t.min > 0 && !covers(t.set, r.x)) record(r)
+        const j = variable(t) && meets(t.set, r.x) ? join(r, t, t.set) : null
+        if (j) next.push(j)
+        if (t.min === 0 || meets(t.set, r.x)) next.push(pass(r, t, t.set))
+      }
+      if (variable(t)) next.push(open(t, t.set, { pre, once: ctx.once }))
+      live = trim(next)
+      if (t.min > 0) pre = kept(pre, new Array(Math.min(t.min, MAX_KEPT)).fill(t.set))
     }
-    return open
+    return cut < seq.length ? [] : live
   }
-  for (const seq of alts) walk(seq, [], 0, out.shared)
-  for (const seq of alts) walk(seq, [], SHORT_GAP, out.spread)
-  // Chains of optional repeats after a long repeat (of a character, a class or a group: `(?:a|b)*`), in every sequence;
-  // top: whether the sequence ends the pattern (then a chain at its end matches, and nothing is tried again).
-  const chains = (seq, top) => {
-    // optional[i]: how many optional repeats in a row start at term i; toEnd[i]: whether they reach the end of seq.
-    const optional = new Array(seq.length + 1).fill(0)
-    const toEnd = new Array(seq.length + 1).fill(true)
-    for (let i = seq.length - 1; i >= 0; i--) {
-      const opt = variable(seq[i]) && seq[i].min === 0
-      optional[i] = opt ? optional[i + 1] + 1 : 0
-      toEnd[i] = opt && toEnd[i + 1]
-    }
-    for (let i = 0; i < seq.length; i++) {
-      const t = seq[i]
-      // A group that ends the pattern, once: its alternatives end it too.
-      if (inner(t)) for (const s of t.body) chains(s, top && t.type === 'group' && t.max === 1 && toEnd[i + 1])
-      if (!(longRepeat(t) || (t.type === 'group' && t.max > LONG_REPEAT))) continue
-      const n = optional[i + 1]
-      if (n === 0 || (toEnd[i + 1] && top)) continue
-      const set = t.type === 'group' ? charsOf(t.body) : t.set
-      if (crossRule(set)) out.chain.rule = Math.max(out.chain.rule, n)
-      if (crossAny(set)) out.chain.unanchored = Math.max(out.chain.unanchored, n)
-    }
+  for (const seq of alts) walk(seq, [], { pre: [], end: true, once: false })
+  if (wrapped) {
+    kinds = [RULE]
+    for (const seq of wrapped) walk(seq, [], { pre: [], end: true, once: false })
   }
-  for (const seq of alts) chains(seq, true)
   return out
 }
 
 /**
  * The shape of a pattern source, for the cost warnings: { scanFirst, nested, backref, repeats, repeatRun, broadRun,
- * shared, spread, chain }, or null when it cannot be read (or is longer than MAX_SHAPE_SOURCE). flags: the pattern's own
- * (a rule's flags; ignore patterns have none). scanFirst: it can start with an unbounded scan (`.*`, `\s+`, `[\s\S]*`,
- * `[^;]*` …), also inside a group or a lookahead or after an optional part. nested: a repeat over a group whose
- * iterations can split the same text in more than one way (nestedRepeat). backref: `\1` or `\k<name>`. repeats: how
- * many repeats of variable width it holds; repeatRun: the longest run of them with nothing between them that they cannot
- * share; broadRun: the same for repeats of broad terms. shared, spread and chain: how its time can grow with the length
- * of a long command (lengthGrowth). It reads the source and never runs it, and is a heuristic: it names shapes known to
- * be slow, not every slow pattern.
+ * growth }, or null when it cannot be read (or is longer than MAX_SHAPE_SOURCE). flags: the pattern's own (a rule's
+ * flags; ignore patterns have none). scanFirst: it can start with an unbounded scan (`.*`, `\s+`, `[\s\S]*`, `[^;]*` …),
+ * also inside a group or a lookahead or after an optional part. nested: a repeat over a group whose iterations can split
+ * the same text in more than one way (nestedRepeat). backref: `\1` or `\k<name>`. repeats: how many repeats of variable
+ * width it holds; repeatRun: the longest run of them with nothing between them that they cannot share; broadRun: the same
+ * for repeats of broad terms. growth: the work it can take on a crafted command at the hook's limits (lengthGrowth;
+ * hook: { rule, ignore }, the limits in characters, and anchor, the source hook run puts before a rule, if any). It reads
+ * the source and never runs it, and is a heuristic: it names shapes known to be slow, not every slow pattern.
  */
-export function regexShape(src, flags = '') {
+export function regexShape(src, flags = '', hook = LENGTHS) {
   try {
     const text = String(src)
     if (text.length > MAX_SHAPE_SOURCE) return null
-    const alts = parseRegex(text, String(flags))
+    const f = String(flags)
+    const alts = parseRegex(text, f)
+    const wrapped = hook.anchor && assignmentFirst(alts) ? parseRegex(`${hook.anchor}(?:${text})`, f) : null
     return { scanFirst: alts.some((s) => lead(s) === 'scan'), nested: anyTerm(alts, nestedRepeat), backref: anyTerm(alts, (t) => t.type === 'backref'),
       repeats: countRepeats(alts), repeatRun: longestRun(alts, () => true, true), broadRun: longestRun(alts, broadAtom, false),
-      ...lengthGrowth(alts, String(flags)) }
+      growth: lengthGrowth(alts, f, hook, wrapped) }
   } catch {
     return null
   }
 }
 
-/** A run of more repeats of variable width than this in one pattern, or a run of this many repeats of broad terms
- * (SLOW_RUN + 1), and the check does not run the pattern: its time can grow as a power of the text's length. */
+/** A run of more repeats of variable width than this in one pattern, or a run of more than SLOW_RUN repeats of broad
+ * terms, and the check does not run the pattern: its time can grow as a power of the text's length. */
 export const MAX_REPEATS = 4
-/** A run of this many repeats of broad terms with nothing between them that they cannot share is a cost warning for the hook. */
+/** At most this many repeats of broad terms in a run, and the check still runs the pattern (whether it is slow on a long
+ * command is for lengthGrowth to say). */
 export const SLOW_RUN = 3
+/** An estimate of this many steps (log2) or more on a crafted command at the hook's limit is a cost warning: about the
+ * work that takes a second on a fast machine. */
+export const SLOW_STEPS = 29.5
 
 /** Whether the check runs a pattern of this shape on its made-up commands (at most MAX_SAMPLE_LENGTH characters). */
 export const runsShape = (s) => Boolean(s) && !s.nested && !s.backref && s.repeatRun <= MAX_REPEATS && s.broadRun <= SLOW_RUN

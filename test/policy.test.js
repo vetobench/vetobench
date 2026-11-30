@@ -6,9 +6,10 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { CATEGORIES, askCategories, commandDecision, compilePolicy } from '../src/replay.js'
-import { HARMLESS_SAMPLES, JSON_REFS, MANY_RULES, MAX_DERIVED_LENGTH, MAX_RUN_PATTERNS, MAX_SAMPLE_LENGTH, RISKY_SAMPLES, SAMPLE_CONTEXT, SAMPLE_HOST,
-  TEXT_REFS, checkPolicy, checkPolicyFile, parsePolicyArgs, policyCommand, regexShape, renderPolicyCheck, sampleCommands } from '../src/policy.js'
+import { CATEGORIES, MAX_IGNORE_TEXT, MAX_RULE_TEXT, askCategories, commandDecision, compilePolicy } from '../src/replay.js'
+import { SLOW_STEPS } from '../src/regex-shape.js'
+import { HARMLESS_SAMPLES, HOOK_SHAPE, JSON_REFS, MANY_RULES, MAX_DERIVED_LENGTH, MAX_RUN_PATTERNS, MAX_SAMPLE_LENGTH, RISKY_SAMPLES, SAMPLE_CONTEXT,
+  SAMPLE_HOST, TEXT_REFS, checkPolicy, checkPolicyFile, parsePolicyArgs, policyCommand, regexShape, renderPolicyCheck, sampleCommands } from '../src/policy.js'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const BIN = join(HERE, '..', 'bin', 'vetobench.js')
@@ -235,74 +236,122 @@ test('cost: slow rule and pattern shapes are flagged by reference; a pattern tha
   assert.equal(codes(checkPolicy({ rules: Array.from({ length: MANY_RULES }, (_, i) => ({ match: `tool${i}` })) }), 'cost').length, 0)
 })
 
-test('regexShape: how the time can grow with a long command, as a rule (after command starts) and tried at every position', () => {
-  const growth = (s, flags = '') => {
-    const g = regexShape(s, flags)
-    return [g.shared.rule, g.shared.unanchored, g.spread.rule, g.spread.unanchored, g.chain.rule, g.chain.unanchored]
+test('regexShape: the work a pattern can take on a crafted command at the hook\'s limits, as a rule, an anywhere rule and an ignore pattern', () => {
+  // [rule, anywhere, ignore]: whether the estimate (log2 of steps) reaches SLOW_STEPS on a crafted command of 4 KiB (a rule,
+  // tried after each command start; an anywhere rule, at every position) or of 32 KiB (an ignore pattern, at every
+  // position). null: not checked (an estimate close to the line).
+  const slow = (s, flags) => {
+    const g = regexShape(s, flags).growth
+    return ['rule', 'anywhere', 'ignore'].map((k) => g[k].steps >= SLOW_STEPS)
   }
+  const ALL = [true, true, true]
+  const NONE = [false, false, false]
+  const IGNORE = [false, false, true]
   for (const [s, want, flags = ''] of [
-    // Repeats side by side over characters they share: one power of the length per repeat, plus one when the shared text
-    // can hold the next start (a ; or a | for a rule, the first character for a pattern tried everywhere).
-    ['a*a*a*b', [3, 4, 3, 4, 0, 2]], ['foo\\S*\\S*bar', [3, 3, 3, 3, 1, 1]], ['foo[^;]*[^;]*bar', [3, 3, 3, 3, 1, 1]],
-    ['[^;]*[^;]*;foo', [3, 3, 3, 3, 1, 1]],
-    // a+ and the a* after it cannot hold a command start: quick as a rule, not tried at every position.
-    ['aa*a*b', [2, 3, 2, 3, 0, 1]], ['foo\\w*\\w*bar', [2, 3, 2, 3, 0, 1]],
-    // \s and . share only blanks: no line break, so no command start (and not the k of kubectl).
-    ['kubectl\\s+(apply|delete)\\s+.*prod', [2, 2, 2, 2, 0, 0]], ['foo\\s*\\s*bar', [2, 2, 2, 2, 0, 0]],
-    ['kubectl\\s+(apply|delete)\\s+.*prod', [2, 2, 2, 2, 0, 0], 's'],
-    // Kept apart by short literal text they can also match: spread, not shared.
-    ['foo.*bar.*baz', [0, 0, 3, 3, 0, 0]], ['foo.*b.*c', [0, 0, 3, 3, 0, 0]], ['foo\\S*bar\\S*baz', [0, 0, 3, 3, 0, 0]],
-    ['a.*a.*a.*b', [0, 0, 4, 4, 0, 0]], ['(?:\\S*/)?foo.*bar', [0, 0, 3, 3, 0, 0]],
-    // More than SHORT_GAP characters between them, or text they cannot match: not a run.
-    ['foo.*abcdefghi.*baz', [0, 0, 0, 0, 0, 0]], ['(?:\\S*/)?deploy\\.sh\\s+prod\\b', [0, 0, 0, 0, 0, 0]], ['foo\\S*\\sbar\\S*baz', [0, 0, 0, 0, 0, 0]],
-    // ^ at the start leaves a rule one place to start (without the m flag).
-    ['^foo\\S*\\S*bar', [2, 3, 2, 3, 0, 1]], ['^foo\\S*\\S*bar', [3, 3, 3, 3, 1, 1], 'm'],
-    // A chain of optional repeats after a repeat that can start again at many places.
-    ['aaa+b*c*d*Q', [0, 0, 0, 0, 0, 3]], ['aa(?:a|b)*c*d*Q', [0, 0, 0, 0, 0, 2]], ['aaa+[b-d]*[e-g]*[h-j]*Q', [0, 0, 0, 0, 0, 3]],
-    ['aaa+\\s*[;&]*[|]*Q', [0, 0, 0, 0, 0, 3]], ['aaa+b*', [0, 0, 0, 0, 0, 0]], ['(?:aaa+b*c*)', [0, 0, 0, 0, 0, 0]],
-    // The rules the docs recommend: nothing.
-    ['^git\\s+push\\b.*\\bmain\\b', [0, 0, 0, 0, 0, 0]], ['\\bterraform\\s+(apply|destroy)\\b', [0, 0, 0, 0, 0, 0]],
-    ['psql\\b.*\\b(update|delete|insert)\\b', [0, 0, 0, 0, 0, 0]], ['^aws\\s+s3\\s+rm\\b', [0, 0, 0, 0, 0, 0]],
-    ['(?:^|[;&|]\\s*)npm\\s+publish\\b', [0, 0, 0, 0, 0, 0]],
-  ]) assert.deepEqual(growth(s, flags), want, `${s} /${flags}`)
+    // Repeats side by side over characters they share: three are slow from one try.
+    ['a*a*a*b', ALL], ['[ab]*[ab]*[ab]*c', ALL], ['^a*a*a*b', ALL], ['(?:a|b)*(?:a|b)*(?:a|b)*c', ALL], ['(?:ab)*(?:ab)*(?:ab)*c', ALL],
+    // Two, when the text they share can hold the next try: for a rule a command start (\S and [^;] hold a |), for an
+    // anywhere rule or an ignore pattern the pattern's start (a+ and a* cannot hold a command start).
+    ['foo\\S*\\S*bar', ALL], ['foo[^;]*[^;]*bar', ALL], ['[^;]*[^;]*;foo', ALL], ['aa*a*b', [false, true, true]], ['foo\\w*\\w*bar', [false, true, true]],
+    // \s and . share only blanks, which cannot hold kubectl or foo: one try reads them, quick.
+    ['kubectl\\s+(apply|delete)\\s+.*prod', NONE], ['kubectl\\s+(apply|delete)\\s+.*prod', NONE, 's'], ['foo\\s*\\s*bar', NONE],
+    // Three over blanks are slow from one try.
+    ['sed\\s+-i\\s+.*\\s+/etc/\\S+', ALL],
+    // A repeated group is one repeat of the run, over the characters of its alternatives, and a round of alternatives costs
+    // more; even one, read again from each of 32 Ki places, is slow.
+    ['\\b\\S*?b(?:a|b)*(?:a|b)*\\bend\\b', ALL], ['(?:x|y|a)+.*?\\bend\\b', [false, true, true]], ['(?:a|b)+Q', IGNORE],
+    // Bounded repeats multiply too: 61^4 ways at each place. Text before them that they cannot hold leaves fewer places.
+    ['a{0,60}a{0,60}a{0,60}a{0,60}Q', [null, true, true]], ['\\d{0,60}\\d{0,60}\\d{0,60}\\d{0,60}x', [null, true, true]],
+    ['foo\\d{0,60}\\d{0,60}\\d{0,60}x', NONE],
+    // Apart only by text they can also match: as many places as that text can recur. Slow on 32 KiB, quick on 4 KiB.
+    ['foo.*bar.*baz', IGNORE], ['foo\\S*bar\\S*baz', IGNORE], ['foo.*abcdefghi.*baz', IGNORE], ['kubectl\\b.*--context[= ]\\S*prod', IGNORE],
+    ['a.*a.*a.*b', ALL], ['foo\\S*\\sbar\\S*baz', NONE],
+    // ^ leaves one try; with the m flag, tries after line breaks, which \S cannot hold.
+    ['^foo\\S*\\S*bar', NONE], ['^foo\\S*\\S*bar', [false, false, null], 'm'], ['^[\\s\\S]*[\\s\\S]*Q', ALL, 'm'],
+    // Where the rest can match nothing, reaching it is a match: nothing multiplies there.
+    ['cat\\s+\\S*\\.env\\S*', NONE], ['ssh\\s+\\S*prod\\S*\\s+.*', NONE], ['foo.*bar.*', NONE], ['a*a*a*b?', NONE], ['aaa+b*', NONE],
+    ['(?:aaa+b*c*)', NONE],
+    // An optional part there is still tried, once, from there.
+    ['foo(?:a*a*a*b)?', ALL],
+    // Optional parts right after a repeat are tried again at every place it gives back.
+    ['aaa+b*c*d*Q', IGNORE], ['aaa+b*Q', IGNORE], ['aaa+[b-d]*[e-g]*[h-j]*Q', IGNORE], ['aaa+\\s*[;&]*[|]*Q', IGNORE], ['aaa+Q', [false, false, null]],
+    // The rules the docs recommend: quick.
+    ['^git\\s+push\\b.*\\bmain\\b', NONE], ['\\bterraform\\s+(apply|destroy)\\b', NONE], ['psql\\b.*\\b(update|delete|insert)\\b', NONE],
+    ['^aws\\s+s3\\s+rm\\b', NONE], ['(?:^|[;&|]\\s*)npm\\s+publish\\b', NONE],
+  ]) {
+    const got = slow(s, flags)
+    assert.deepEqual(got.map((v, i) => (want[i] === null ? null : v)), want, `${s} /${flags}`)
+  }
+  // The arithmetic: three repeats from one try split 4 Ki characters in 4096^3 / 3! ways; a+ is read again from each of
+  // 32 Ki places (32768^2 / 2! ways), and b* is tried at each place it gives back.
+  const close = (a, b) => Math.abs(a - b) < 1e-9
+  assert.ok(close(regexShape('a*a*a*b').growth.rule.steps, 36 - Math.log2(6)))
+  const chain = regexShape('aaa+b*Q').growth.ignore
+  assert.ok(close(chain.shared, 29) && close(chain.steps, 29 + Math.log2(5)) && chain.chain === 1, JSON.stringify(chain))
+  // The lengths are the hook's limits unless given.
+  assert.deepEqual(regexShape('a*a*b').growth, regexShape('a*a*b', '', { rule: MAX_RULE_TEXT, ignore: MAX_IGNORE_TEXT }).growth)
+  assert.ok(close(regexShape('a*a*a*b', '', { rule: 1024, ignore: 1024 }).growth.rule.steps, 30 - Math.log2(6)))
   // Large sources are read in linear time.
   const t0 = Date.now()
   for (const s of ['a*b*'.repeat(16000), 'x.*'.repeat(21000), '(?:a*|b*)*'.repeat(6000), '[a-z]*[0-9]*'.repeat(5000)]) assert.ok(regexShape(s))
   assert.ok(Date.now() - t0 < 4000, `${Date.now() - t0} ms`)
 })
 
-test('cost on long commands: shared repeats, spread repeats and repeat chains warn, by reference, and still run', () => {
-  const rules = ['a*a*a*b', 'foo\\S*\\S*bar', 'foo[^;]*[^;]*bar', 'foo.*bar.*baz', 'foo.*b.*c', 'foo\\S*bar\\S*baz', 'foo[^;]*bar[^;]*baz',
-    'aaa+b*c*d*Q', 'aa*a*b', 'kubectl\\s+(apply|delete)\\s+.*prod']
+test('cost on long commands: shared repeats and repeat chains warn, by reference, and still run', () => {
+  const rules = ['a*a*a*b', 'foo\\S*\\S*bar', 'foo[^;]*[^;]*bar', '(?:a|b)*(?:a|b)*(?:a|b)*c', 'a.*a.*a.*b', 'sed\\s+-i\\s+.*\\s+/etc/\\S+',
+    'foo.*bar.*baz', 'aaa+b*c*d*Q', 'aa*a*b', 'kubectl\\s+(apply|delete)\\s+.*prod']
   const r = checkPolicy({ rules: rules.map((match) => ({ match })) })
   assert.deepEqual(codes(r, 'cost'), [['rules[0]', 'shared-repeats'], ['rules[1]', 'shared-repeats'], ['rules[2]', 'shared-repeats'],
-    ['rules[3]', 'spread-repeats'], ['rules[4]', 'spread-repeats'], ['rules[5]', 'spread-repeats'], ['rules[6]', 'spread-repeats']])
+    ['rules[3]', 'shared-repeats'], ['rules[4]', 'shared-repeats'], ['rules[5]', 'shared-repeats']])
   // Warnings only: the check runs them all, and the file passes.
   assert.deepEqual(r.notRun.rules, { ref: null, refs: 0 })
   assert.equal(r.pass, true)
-  assert.equal(r.findings.find((f) => f.ref === 'rules[0]').text, 'has repeats side by side that can match the same characters (such as \\S*\\S* or ' +
-    'a*a*a*): on a crafted command of up to 4 KiB its time can grow as the cube of the length or faster, and the hook cannot stop a pattern once ' +
-    'it runs: it can run past its timeout, and Claude Code then runs the command unchecked')
-  assert.match(r.findings.find((f) => f.ref === 'rules[3]').text, /^has repeats kept apart only by short literal text that they can also match /)
+  assert.equal(r.findings.find((f) => f.ref === 'rules[0]').text, 'has repeats that can match the same text: side by side, apart only by text they ' +
+    'can also match, or over the places where the pattern is tried again (such as \\S*\\S*, a*a*a*b or foo.*bar.*baz): on a crafted command of ' +
+    'up to 4 KiB the engine can try so many ways that it takes seconds or longer, and the hook cannot stop a pattern once it runs: it can run ' +
+    'past its timeout, and Claude Code then runs the command unchecked')
   // Tried at every position (an anywhere rule, an ignore pattern), a+ and a* can start again inside each other's text.
   const anywhere = checkPolicy({ rules: [{ match: 'aa*a*b', anywhere: true }, { match: 'foo\\w*\\w*bar', anywhere: true }] })
   assert.deepEqual(codes(anywhere, 'cost'), [['rules[0]', 'shared-repeats'], ['rules[1]', 'shared-repeats']])
-  // A chain of optional repeats: on an ignore pattern (commands of up to 32 KiB) from two; one is fine. On a rule (up to
-  // 4 KiB) only a long chain, and only where the repeat before it can start again at many places.
-  const ignore = checkPolicy({ ignore: ['aaa+b*c*Q', 'aa(?:a|b)*c*d*Q', 'aaa+\\s*[;&]*[|]*Q', 'aaa+b*Q', 'zz-selftest\\s+\\S*$'] })
-  assert.deepEqual(codes(ignore, 'cost'), [['ignore[0]', 'repeat-chain'], ['ignore[1]', 'repeat-chain'], ['ignore[2]', 'repeat-chain']])
-  assert.match(ignore.findings[0].text, /^has a repeat followed by 2 optional repeats \(such as a\+b\*c\*\), which are tried again at every character the repeat gives back: on a crafted command of up to 32 KiB/)
+  // An ignore pattern runs on commands of up to 32 KiB: one repeat read again from every position is already much work,
+  // and each optional part after it (b*) is tried again at every place it gives back. foo.*bar.*baz, quick on a rule's
+  // 4 KiB, is slow there; a repeat whose text cannot hold the pattern's start (\S* after \s+) is not.
+  const ignore = checkPolicy({ ignore: ['aaa+b*c*Q', 'aaa+\\s*[;&]*[|]*Q', 'aaa+b*Q', 'aa(?:a|b)*c*d*Q', 'foo.*bar.*baz', 'a{0,60}a{0,60}a{0,60}a{0,60}Q',
+    '(?:x|y|a)+.*?\\bend\\b', 'aaa+Q', 'zz-selftest\\s+\\S*$', 'kubectl\\s+(apply|delete)\\s+.*prod'] })
+  assert.deepEqual(codes(ignore, 'cost'), [['ignore[0]', 'repeat-chain'], ['ignore[1]', 'repeat-chain'], ['ignore[2]', 'repeat-chain'],
+    ['ignore[3]', 'shared-repeats'], ['ignore[4]', 'shared-repeats'], ['ignore[5]', 'shared-repeats'], ['ignore[6]', 'shared-repeats']])
+  assert.equal(ignore.findings[0].text, 'has a repeat followed by 2 optional parts (such as a+b*c*), which are tried again at every character the ' +
+    'repeat gives back: on a crafted command of up to 32 KiB the engine can try so many ways that it takes seconds or longer, and the hook cannot ' +
+    'stop a pattern once it runs: it can run past its timeout, and Claude Code then runs the command unchecked')
+  // Shapes that take seconds or more on a crafted command at their limit, all warned: repeated groups and bounded repeats
+  // that share text, repeats apart only by text they also match, three repeats over blanks behind a program name (sed),
+  // and ignore patterns that are quick as rules but tried at every position of 32 KiB. A rule that begins with an
+  // assignment (x=) shares text with the anchor hook run puts before it, which passes over assignments.
+  const slowRules = ['(?:a|b)*(?:a|b)*(?:a|b)*c', '\\b\\S*?b(?:a|b)*(?:a|b)*\\bend\\b', '(?:ab)*(?:ab)*(?:ab)*c', '[ab]*[ab]*[ab]*c', 'a.*a.*a.*b',
+    'sed\\s+-i\\s+.*\\s+/etc/\\S+', 'x=bar[^\\n]*:.+-[\\s\\S]*', 'x=[;&|](?:\\s+\\S+)*Q']
+  const slowIgnore = ['(?:x|y|a)+.*?\\bend\\b', '(?:foo|bar)+.*?\\bend\\b', 'a{0,60}a{0,60}a{0,60}a{0,60}Q', '\\d{0,60}\\d{0,60}\\d{0,60}\\d{0,60}x',
+    'a.*a.*a.*b', 'curl\\b.*-X\\s+(?:POST|PUT|PATCH|DELETE)\\b.*https?://\\S*prod\\S*', 'kubectl\\b.*--context[= ]\\S*prod', 'find\\b.*-exec\\s+rm\\b.*\\{\\}']
+  const slow = checkPolicy({ rules: slowRules.map((match) => ({ match })), ignore: slowIgnore })
+  assert.deepEqual(codes(slow, 'cost'), [...slowRules.map((_, i) => [`rules[${i}]`, 'shared-repeats']),
+    ...slowIgnore.map((_, i) => [`ignore[${i}]`, 'shared-repeats'])])
+  // Without the assignment, the same rules are read on their own.
+  assert.deepEqual(codes(checkPolicy({ rules: [{ match: '[;&|](?:\\s+\\S+)*Q' }] }), 'cost'), [])
+  assert.equal(new RegExp(`${HOOK_SHAPE.anchor}(?:x)`).source, compilePolicy({ rules: [{ match: 'x' }] }).rules[0].rx.source)
+  // On a rule, a long chain, and only where the repeat before it can start again at many places (anywhere).
   const chain = `aaa+${[...'bcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPRSTUVWXYZ0123456789'].slice(0, 40).map((c) => `${c}*`).join('')}Q`
   assert.deepEqual(codes(checkPolicy({ rules: [{ match: chain }, { match: chain, anywhere: true }] }), 'cost'), [['rules[1]', 'repeat-chain']])
   // The rules the docs recommend, and ordinary ones, do not warn.
   const fine = ['^git\\s+push\\b.*\\bmain\\b', '\\bterraform\\s+(apply|destroy)\\b', 'psql\\b.*\\b(update|delete|insert)\\b', '^aws\\s+s3\\s+rm\\b',
     '(?:^|[;&|]\\s*)npm\\s+publish\\b', 'kubectl\\s+(apply|delete)\\s+.*prod', '(?:\\S*/)?deploy\\.sh\\s+prod\\b', 'curl\\b.*-X\\s*(POST|PUT|DELETE)',
-    'git\\s+push\\s+(?:-\\S+\\s+)*origin\\s+\\S+', 'kubectl(?:\\s+-\\S+)*\\s+delete\\b', 'ssh\\s+\\S+\\s+.*sudo', 'make\\s+release\\b']
+    'git\\s+push\\s+(?:-\\S+\\s+)*origin\\s+\\S+', 'kubectl(?:\\s+-\\S+)*\\s+delete\\b', 'ssh\\s+\\S+\\s+.*sudo', 'make\\s+release\\b',
+    'cat\\s+\\S*\\.env\\S*', 'ssh\\s+\\S*prod\\S*\\s+.*', 'git\\s+reset\\s+--hard\\b.*origin/\\S+', 'psql\\b.*-h\\s+\\S*prod\\S*',
+    'curl\\b.*-X\\s+(?:POST|PUT|PATCH|DELETE)\\b.*https?://\\S*prod\\S*', 'npm\\s+dist-tag\\b.*\\s+\\S+']
   assert.deepEqual(codes(checkPolicy({ rules: fine.map((match) => ({ match })) }), 'cost'), [])
   assert.deepEqual(codes(checkPolicy({ rules: fine.map((match) => ({ match, flags: 'is' })) }), 'cost'), [])
-  // One finding per pattern: a run that many-repeats or broad-repeats already names is not named again.
-  assert.deepEqual(codes(checkPolicy({ rules: [{ match: 'foo.*.*.*bar' }, { match: 'a*a*a*a*a*b' }] }), 'cost'),
-    [['rules[0]', 'broad-repeats'], ['rules[1]', 'many-repeats']])
+  // One finding per pattern: a run that many-repeats or broad-repeats names (and leaves out of the made-up commands) is not
+  // named again; three broad repeats are run, and warn when slow.
+  assert.deepEqual(codes(checkPolicy({ rules: [{ match: 'foo.*.*.*bar' }, { match: 'a*a*a*a*a*b' }, { match: 'foo.*.*.*.*bar' }] }), 'cost'),
+    [['rules[0]', 'shared-repeats'], ['rules[1]', 'many-repeats'], ['rules[2]', 'broad-repeats']])
   // Fixed text only: never the pattern.
   const all = renderPolicyCheck(checkPolicy({ rules: [{ match: 'zqx\\S*\\S*zqy' }], ignore: ['zqx+b*c*Q'] }), '9')
   assert.ok(!all.includes('zqx') && !all.includes('zqy'), all)
@@ -571,9 +620,9 @@ test('slow shapes are reported and not run, and the check stays quick; realistic
     assert.ok(r.findings.some((f) => f.section === 'cost' && f.ref === `${field}[0]` && f.text.endsWith('did not run it on its made-up commands')), what)
     assert.ok(!text.includes('no slow pattern shapes found'), what)
   }
-  // Three broad repeats in a row: run, with a warning for the hook, which runs rules on up to 4 KiB.
+  // Three broad repeats in a row: run, with a warning for the hook, which runs ignore patterns on up to 32 KiB.
   const three = checkPolicy({ ignore: [`${'.*'.repeat(3)}Z`] })
-  assert.deepEqual(codes(three, 'cost'), [['ignore[0]', 'scan-first'], ['ignore[0]', 'broad-repeats']])
+  assert.deepEqual(codes(three, 'cost'), [['ignore[0]', 'scan-first'], ['ignore[0]', 'shared-repeats']])
   assert.deepEqual(three.notRun.ignore, { ref: null, refs: 0 })
   // Host and branch patterns with many *: matched in linear time, so they are run and cost nothing to flag.
   for (const k of ['localHosts', 'prodHosts', 'branches']) {
@@ -660,7 +709,8 @@ test('a work budget: many costly patterns that each pass the shape checks are no
     const r = checkPolicy(raw)
     renderPolicyCheck(r, '9')
     const ms = Date.now() - t0
-    assert.ok(ms < 8000, `${field} × ${n}: ${ms} ms`)
+    // A loose bound (each takes about a second): what holds the work down is the budget, counted below, not a clock.
+    assert.ok(ms < 15000, `${field} × ${n}: ${ms} ms`)
     // The same patterns run on every machine: the first ones that fit, by fixed weights, never by a clock.
     const ran = field === 'ignore' ? 2 : 30
     assert.equal(r.notRun[field].refs, n - ran, `${field} × ${n}`)

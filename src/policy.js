@@ -6,7 +6,7 @@
 import { resolve } from 'node:path'
 import { BUILT_IN, CATEGORIES, MAX_CONTAINS, MAX_IGNORE_TEXT, MAX_OWNER_PATTERNS, MAX_OWNERS, MAX_RULE_TEXT, UNCHECKED, askDecision,
   commandDecision, compilePolicy, readPolicyFile } from './replay.js'
-import { MAX_REPEATS, SLOW_RUN, regexShape, runsShape } from './regex-shape.js'
+import { MAX_REPEATS, SLOW_RUN, SLOW_STEPS, regexShape, runsShape } from './regex-shape.js'
 
 export { regexShape }
 
@@ -309,17 +309,14 @@ const SCAN_TEXT = {
 /** Where a pattern runs: a rule after each command start, on up to MAX_RULE_TEXT characters; an anywhere rule at every
  * position, on as many; an ignore pattern at every position, on commands of up to MAX_IGNORE_TEXT characters. */
 const KINDS = {
-  rule: { anchored: true, length: `${MAX_RULE_TEXT / 1024} KiB` },
-  anywhere: { anchored: false, length: `${MAX_RULE_TEXT / 1024} KiB` },
-  ignore: { anchored: false, length: `${MAX_IGNORE_TEXT / 1024} KiB` },
+  rule: { length: `${MAX_RULE_TEXT / 1024} KiB` },
+  anywhere: { length: `${MAX_RULE_TEXT / 1024} KiB` },
+  ignore: { length: `${MAX_IGNORE_TEXT / 1024} KiB` },
 }
-/** A run of repeats whose time can grow as this power of the command's length, or faster, is a warning: on a crafted
- * long command, one such pattern can take longer than the hook has. */
-export const SLOW_DEGREE = 3
-/** A chain of this many optional repeats after a repeat that can start again at many places is a warning: for an ignore
- * pattern, which runs on commands of up to 32 KiB, from two; for a rule, on up to 4 KiB, from LONG_CHAIN. */
-export const SLOW_CHAIN = 2
-export const LONG_CHAIN = 32
+/** What regexShape needs to know about the hook: the text limits, and the anchor hook run puts before each rule's match
+ * (read off a compiled rule, so the two cannot differ). */
+const ANCHORED = compilePolicy({ rules: [{ match: 'x' }] }).rules[0].rx.source
+export const HOOK_SHAPE = Object.freeze({ rule: MAX_RULE_TEXT, ignore: MAX_IGNORE_TEXT, anchor: ANCHORED.slice(0, -'(?:x)'.length) })
 const CANNOT_STOP = 'and the hook cannot stop a pattern once it runs: it can run past its timeout, and Claude Code then runs the command unchecked'
 
 const LEFT_OUT = '; so this check did not run it on its made-up commands'
@@ -345,7 +342,7 @@ const runCost = (s, kind, commands) => RUN_COST[kind === 'rule' ? 'rule' : 'unan
 function shapeFindings(out, ref, src, kind, flags, shapes) {
   // The same source with the same flags has the same shape: read it once.
   const key = `${flags}/${src}`
-  if (!shapes.has(key)) shapes.set(key, regexShape(src, flags))
+  if (!shapes.has(key)) shapes.set(key, regexShape(src, flags, HOOK_SHAPE))
   const s = shapes.get(key)
   if (!s) {
     out.push(finding('cost', 'warn', ref, 'shape-unread', `has a shape vetobench could not read (it may be too long or too deeply nested)${LEFT_OUT}`))
@@ -362,31 +359,27 @@ function shapeFindings(out, ref, src, kind, flags, shapes) {
   if (s.repeatRun > MAX_REPEATS) {
     out.push(finding('cost', 'warn', ref, 'many-repeats', `has ${num(s.repeatRun)} repeats of variable length (*, +, ?, {n,m}) with no literal ` +
       `text between them: the ways to try them grow as a power of the command's length${LEFT_OUT}`))
-  } else if (s.broadRun >= SLOW_RUN) {
+  } else if (s.broadRun > SLOW_RUN) {
     out.push(finding('cost', 'warn', ref, 'broad-repeats', `has ${num(s.broadRun)} repeats of broad classes (such as .*, \\S* or \\w+) with no ` +
-      `literal text between them, which can backtrack for a very long time on a long command${run ? '' : LEFT_OUT}`))
-  } else {
+      `literal text between them, which can backtrack for a very long time on a long command${LEFT_OUT}`))
+  } else if (!s.nested) {
+    // A repeat inside a repeat is named above already, and can take far longer.
     lengthFindings(out, ref, s, kind)
   }
   return { skip: !run, shape: s }
 }
 
-/** The findings for shapes whose time grows fast with the command's length (lengthGrowth in regex-shape.js): at most one
- * per pattern, the first of shared repeats, spread repeats and a chain of optional repeats. */
+/** The finding for a shape that can take very long on a crafted command at the hook's limit (growth, from lengthGrowth
+ * in regex-shape.js), at most one per pattern: repeats that share text, else a repeat followed by optional parts. */
 function lengthFindings(out, ref, s, kind) {
-  const { anchored, length } = KINDS[kind]
-  const at = (g) => (anchored ? g.rule : g.unanchored)
-  const tail = () => `: on a crafted command of up to ${length} its time can grow as the cube of the length or faster, ${CANNOT_STOP}`
-  if (at(s.shared) >= SLOW_DEGREE) {
-    out.push(finding('cost', 'warn', ref, 'shared-repeats', `has repeats side by side that can match the same characters (such as \\S*\\S* or ` +
-      `a*a*a*)${tail()}`))
-  } else if (at(s.spread) >= SLOW_DEGREE) {
-    out.push(finding('cost', 'warn', ref, 'spread-repeats', 'has repeats kept apart only by short literal text that they can also match (such as ' +
-      `foo.*bar.*baz)${tail()}`))
-  } else if (at(s.chain) >= (kind === 'ignore' ? SLOW_CHAIN : LONG_CHAIN)) {
-    out.push(finding('cost', 'warn', ref, 'repeat-chain', `has a repeat followed by ${num(at(s.chain))} optional repeats (such as a+b*c*), which ` +
-      `are tried again at every character the repeat gives back: on a crafted command of up to ${length} its time can grow as the square of ` +
-      `the length times their number, ${CANNOT_STOP}`))
+  const g = s.growth[kind]
+  const tail = `: on a crafted command of up to ${KINDS[kind].length} the engine can try so many ways that it takes seconds or longer, ${CANNOT_STOP}`
+  if (g.shared >= SLOW_STEPS) {
+    out.push(finding('cost', 'warn', ref, 'shared-repeats', 'has repeats that can match the same text: side by side, apart only by text they can ' +
+      `also match, or over the places where the pattern is tried again (such as \\S*\\S*, a*a*a*b or foo.*bar.*baz)${tail}`))
+  } else if (g.steps >= SLOW_STEPS) {
+    out.push(finding('cost', 'warn', ref, 'repeat-chain', `has a repeat followed by ${num(g.chain)} optional parts (such as a+b*c*), which ` +
+      `are tried again at every character the repeat gives back${tail}`))
   }
 }
 

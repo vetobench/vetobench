@@ -35,6 +35,24 @@ async function racingClock(f) {
     Date.now = real
   }
 }
+/** Counts the patterns of a compiled policy that run (its rules and ignore patterns), and calls tick after each one. */
+function counted(policy, tick = () => {}) {
+  const count = { runs: 0 }
+  const wrap = (rx) => {
+    const test = rx.test.bind(rx)
+    rx.test = (s) => {
+      count.runs += 1
+      try {
+        return test(s)
+      } finally {
+        tick()
+      }
+    }
+  }
+  for (const r of policy.rules) wrap(r.rx)
+  for (const rx of policy.ignore) wrap(rx)
+  return count
+}
 
 // Many rules that are each a little slow on this command (two broad repeats in a row, a few milliseconds each), then one
 // that matches. With no deadline the last rule always answers.
@@ -74,16 +92,20 @@ test('many moderately slow rules: past the deadline the check stops between them
   assert.deepEqual(askDecision(CMD, policy), { categories: ['custom'], owner: null })
   assert.deepEqual(commandDecision(CMD, policy), { categories: ['custom'], owner: null })
   // A deadline that passes while the rules run (about three rules' time, of the 40): the ask for a command vetobench
-  // could not check, not the last rule's category, and not silence. It stops long before all 40 have run.
+  // could not check, not the last rule's category, and not silence. It stops before the last rule (counted, not timed:
+  // about three run, and all 40 would need each to run more than ten times faster than it just did). The next test
+  // counts exactly where it stops, on a clock of its own.
   const budget = Math.max(5, Math.ceil(3 * one))
-  const [d, ms] = timed(() => askDecision(CMD, policy, { deadline: Date.now() + budget }))
-  assert.deepEqual(d, NOT_CHECKED)
-  assert.ok(ms < 20 * one + budget, `${ms} ms, one rule ${one} ms`)
+  const ran = counted(policy)
+  assert.deepEqual(askDecision(CMD, policy, { deadline: Date.now() + budget }), NOT_CHECKED)
+  assert.ok(ran.runs < RULES.length, `${ran.runs} of ${RULES.length} rules ran`)
   // Through ignore patterns too: many slow ones that never match (anchored with ^, as a rule is at command starts), then
   // the rules.
   const ignoring = compilePolicy({ ignore: RULES.slice(0, 40).map((r) => `^${r.match}`), rules: [RULES[40]] })
   assert.deepEqual(commandDecision(CMD, ignoring), { categories: ['custom'], owner: null })
+  const skipped = counted(ignoring)
   assert.deepEqual(commandDecision(CMD, ignoring, { deadline: Date.now() + budget }), NOT_CHECKED)
+  assert.ok(skipped.runs < 40, `${skipped.runs} of 40 ignore patterns ran`)
   // hook run itself, with that budget from its own start (reading its input and the policy file included).
   const dir = mkdtempSync(join(tmpdir(), 'vetobench-deadline-'))
   try {
@@ -95,6 +117,32 @@ test('many moderately slow rules: past the deadline the check stops between them
     assert.deepEqual(JSON.parse(await runHook(['--policy', file], { stdin })), ask('custom'))
   } finally {
     rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('the deadline is checked before each rule and ignore pattern: on a clock that moves only as they run, exactly the ones before it run', () => {
+  const real = Date.now
+  let t = 0
+  Date.now = () => t
+  try {
+    // Each pattern takes one second of this clock. With the deadline at 3.5 s, the first four start in time (at 0, 1, 2
+    // and 3 s); the fifth would start at 4 s, so the check stops there and asks.
+    const policy = compilePolicy({ rules: RULES })
+    const ran = counted(policy, () => { t += 1000 })
+    assert.deepEqual(askDecision('aaa', policy, { deadline: 3500 }), NOT_CHECKED)
+    assert.equal(ran.runs, 4)
+    t = 0
+    const ignoring = compilePolicy({ ignore: RULES.slice(0, 40).map((r) => `^${r.match}`), rules: [RULES[40]] })
+    const skipped = counted(ignoring, () => { t += 1000 })
+    assert.deepEqual(commandDecision('aaa', ignoring, { deadline: 3500 }), NOT_CHECKED)
+    assert.equal(skipped.runs, 4)
+    // Without a deadline every rule runs, and the last one answers.
+    t = 0
+    ran.runs = 0
+    assert.deepEqual(askDecision('aaa', policy), { categories: ['custom'], owner: null })
+    assert.equal(ran.runs, RULES.length)
+  } finally {
+    Date.now = real
   }
 })
 
