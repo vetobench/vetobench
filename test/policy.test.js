@@ -428,7 +428,7 @@ test('a rule or ignore pattern the engine cannot run is a problem; neither the p
         assert.deepEqual(commandDecision(command, compiled), { categories: ['unchecked'], owner: null }, command)
       }
       const text = renderPolicyCheck(r, '9')
-      assert.match(text, new RegExp(`\\n {2}fail {2}${ref.replace(/[[\]]/g, '\\$&')} {2}cannot run in the regular expression engine`))
+      assert.match(text, new RegExp(`\\n {2}fail {2}${ref.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')} {2}cannot run in the regular expression engine`))
       assert.match(text, /\nA rule or ignore pattern that cannot run makes hook run ask about every command/)
       assert.match(text, /\nCost: nothing to flag in the patterns that can run; the ones that cannot are named above\.\n/)
       if (ref.startsWith('rules')) assert.match(text, /stay silent \(rules\[0\] not run: cannot tell\)/)
