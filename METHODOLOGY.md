@@ -21,6 +21,10 @@ Transcripts are deleted after `cleanupPeriodDays` (default 30). Fix the window w
 | Answer to the agent's question | a `user_*` decision on `AskUserQuestion`. **This is not counted as an approval** |
 | Blocked | reject by the classifier, a safety check, or you |
 
+### The classifier can approve in `dontAsk` mode
+
+Running `claude -p --permission-mode dontAsk --allowedTools …` does not keep the AI classifier out of a session. For the Claude in Chrome tools, Claude Code (read in 2.1.330 and 2.1.332) can apply a "classifier floor", switched on by a server-side feature flag or the `CLAUDE_CHROME_CLASSIFIER_FLOOR` environment variable. With the floor on, a whole-tool allow rule, `--allowedTools` included, no longer approves a Chrome tool by itself. A Chrome call that would ask then goes to auto mode's checks instead of a prompt (in `dontAsk`, instead of a refusal), provided the account can run the classifier and the tool has an allow rule or the site is already allowed. Chrome tools on auto mode's list of safe tools (`find`, `get_page_text`, `read_page`, `tabs_close_mcp` and a few others) then run without the classifier, recorded with the reason `mode` or with no reason. The rest (`navigate`, `tabs_create_mcp`, `tabs_context_mcp`, and the tools that click or type) are judged by the classifier and recorded with the reason `classifier`. vetobench counts each record as it reads: "Permission mode", "Other static" or "AI classifier". In the author's own `dontAsk` job, `Read` and `Write` from the same allow-list were recorded as static rules (`ruleSource: cliArg`). No Chrome call in that job was. This comes from Claude Code's code and one job's transcripts. Nothing documents it, and it can change in any release.
+
 ## Where the agent was running
 
 Each decision is also counted by where the agent was running when it was made.

@@ -230,10 +230,11 @@ export function meaning(h) {
   } else {
     out.push('No headless action was refused for want of an approver in this window.')
   }
-  // The record says only "mode": the permission mode or the tool allow-list let the call run. Which mode is not recorded.
+  // The record says only "mode": the permission mode let the call run. Which mode is not recorded. An allow-list approval
+  // (`--allowedTools`) is recorded as a rule (`ruleSource: cliArg`), not as "mode"; auto mode's list of safe tools is "mode".
   const m = hl.gates.mode
   if (m) out.push(`${s(m, 'headless action')} ${m === 1 ? 'was' : 'were'} approved with the recorded reason "mode": the permission ` +
-    'mode or the tool allow-list, not a rule in your settings or the classifier.')
+    'mode (such as auto mode for tools it treats as safe), not a rule in your settings or the classifier.')
   const ia = h.runs.interactive.noApprover.total
   if (ia) out.push(`In interactive sessions, ${s(ia, 'action')} ${ia === 1 ? 'was' : 'were'} refused because Claude Code had no ` +
     'way to ask you.')
