@@ -774,7 +774,7 @@ const OWNER_LABEL_TEXT = '1 to 40 characters: letters, digits, spaces (not at ei
 
 // Owners are matched on text the agent writes, and the hook has seconds before Claude Code gives up on it and runs the
 // command unchecked. So owner matching uses no regular expression: category names, plain substrings (String includes)
-// and `*` globs matched part by part, each linear in its input, with every input and list bounded below. A label then
+// and `*` globs matched part by part without backtracking, with every input and list bounded below. A label then
 // never costs the ask, and a replay gives the same owners on every machine.
 /** Owners are looked up only for commands up to this many characters; a longer command's ask has no owner. */
 export const MAX_OWNER_COMMAND = 4096
@@ -829,7 +829,7 @@ function globMatcher(pattern, ignoreCase) {
 //   new RegExp('^' + s.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*') + '$', flags)
 // (flags 'i' for hosts, after s.toLowerCase(); test/replay-glob.test.js keeps that form to compare with). A pattern with
 // many `*` then backtracked in time that grew as a power of the name's length, in the hook as well. They are now matched
-// part by part, in time linear in the name, with the same answers: `*` takes any run of code units but a line break
+// part by part, with no backtracking across `*` (each literal part is found with indexOf, so at most name × part), with the same answers: `*` takes any run of code units but a line break
 // (\n, \r, U+2028, U+2029, which `.` leaves out), everything else is literal, and hosts compare case as the `i` flag does.
 
 const FOLDED = new Map()

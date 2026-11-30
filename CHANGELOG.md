@@ -12,7 +12,7 @@ Corrections to published numbers go here as **retractions**: the claim as publis
 
 ### Fixed
 
-- A `localHosts`, `prodHosts` or `branches` pattern with many `*` could make the hook slow: each `*` was a `.*` in a regular expression, and with many of them a long host or branch name took a time that grew as a power of its length (20 `*` and a host of 50 characters ran past the hook's 10 seconds). These patterns are now matched part by part, without a regular expression, in time linear in the name, with the same answers: `*` still takes any run of characters but a line break, everything else is literal, and hosts still compare case as before. A randomized test compares the two on synthetic patterns and names; the replay numbers in CLAIMS.md are unchanged.
+- A `localHosts`, `prodHosts` or `branches` pattern with many `*` could make the hook slow: each `*` was a `.*` in a regular expression, and with many of them a long host or branch name took a time that grew as a power of its length, enough to run past the hook's timeout. These patterns are now matched part by part, without a regular expression, so the time no longer grows with the number of `*`, with the same answers: `*` still takes any run of characters but a line break, everything else is literal, and hosts still compare case as before. A randomized test compares the two on synthetic patterns and names; the replay numbers in CLAIMS.md are unchanged.
 - `vetobench headless` no longer says an approval with the recorded reason `mode` may come from the tool allow-list. An approval by `--allowedTools` is recorded as a rule and counted under static allow-rules; `mode` is the permission mode, such as auto mode for tools it treats as safe. No count changes.
 
 ### Documentation

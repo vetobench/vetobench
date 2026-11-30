@@ -140,7 +140,7 @@ Your `rules` and `ignore` patterns are regular expressions run on text the agent
 | N repeats of broad classes | warn | 3 or more repeats of `.`, `\s`, `\S`, `\w`, `\W`, `\D`, a negated class or a class that holds one of those or a blank, with no required literal character between them (`.*.*.*`, `\S*\S*\S*`, `\s+.*\s+`). The check runs a run of 3 (on its short commands it is quick; the hook runs rules on up to 4 KiB), not one of 4 or more |
 | a shape vetobench could not read | warn | A pattern over 64 KiB, nested more than 256 groups deep, or one the reader does not follow |
 
-`localHosts`, `prodHosts` and `branches` are not regular expressions: they are matched part by part, in time linear in the host or branch name, however many `*` they hold, so the check has nothing to flag in them.
+`localHosts`, `prodHosts` and `branches` are not regular expressions: they are matched part by part, without backtracking across `*`, so the time does not grow with the number of `*` they hold, and the check has nothing to flag in them.
 
 #### Which patterns are run
 
