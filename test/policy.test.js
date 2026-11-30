@@ -291,10 +291,11 @@ test('regexShape: the work a pattern can take on a crafted command at the hook\'
   // The lengths are the hook's limits unless given.
   assert.deepEqual(regexShape('a*a*b').growth, regexShape('a*a*b', '', { rule: MAX_RULE_TEXT, ignore: MAX_IGNORE_TEXT }).growth)
   assert.ok(close(regexShape('a*a*a*b', '', { rule: 1024, ignore: 1024 }).growth.rule.steps, 30 - Math.log2(6)))
-  // Large sources are read in linear time.
+  // Large sources are read without blowing up: a quadratic reader would take minutes on these 64 KB sources. The bound
+  // is loose on purpose (a shared CI runner on an older Node took about 4 s where a laptop takes a fraction of one).
   const t0 = Date.now()
   for (const s of ['a*b*'.repeat(16000), 'x.*'.repeat(21000), '(?:a*|b*)*'.repeat(6000), '[a-z]*[0-9]*'.repeat(5000)]) assert.ok(regexShape(s))
-  assert.ok(Date.now() - t0 < 4000, `${Date.now() - t0} ms`)
+  assert.ok(Date.now() - t0 < 30000, `${Date.now() - t0} ms`)
 })
 
 test('cost on long commands: shared repeats and repeat chains warn, by reference, and still run', () => {
