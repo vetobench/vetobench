@@ -12,6 +12,7 @@ Corrections to published numbers go here as **retractions**: the claim as publis
 
 ### Documentation
 
+- CLAIMS #7 (the hook replay, 15 asks) now says it was measured with vetobench 0.3.0 and earlier. Since 0.4.0 the same replay gives 24: the 15, plus 9 "Command vetobench could not check" asks on commands longer than the 4 KiB the policy's own rules run on. Not a retraction: the claim holds for the version it names.
 - METHODOLOGY explains why the AI classifier can approve in a `claude -p --permission-mode dontAsk` run: for the Claude in Chrome tools, Claude Code can send a call that would ask to auto mode's checks instead of refusing it. Read from Claude Code's code and one job's transcripts; undocumented and subject to change.
 
 ## 0.4.0 (2026-11-30)
