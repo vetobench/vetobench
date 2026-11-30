@@ -1063,30 +1063,44 @@ function ownerOf(owners, categories, found, text) {
  * command never lets it pass silently. When the check was incomplete (a variable bound left a reference or an
  * assignment out, or the text was too long for the policy's rules), the categories that did match are the answer, and
  * UNCHECKED with no owner when none did.
+ *
+ * deadline (hook run only): a Date.now() time. Once it has passed, the check stops before its next built-in category or
+ * rule, or before it works out the answer, and the answer is the UNCHECKED ask with no owner, whatever matched so far
+ * (fail closed). A regular expression that is running cannot be stopped, so the deadline bounds the time of many of them
+ * together, not of one. Without it (replay, policy check, hook install and test) the answer never depends on time.
  */
-export function askDecision(command, policy = DEFAULT_POLICY) {
+export function askDecision(command, policy = DEFAULT_POLICY, { deadline } = {}) {
   try {
-    return decide(command, policy)
+    return decide(command, policy, lateness(deadline))
   } catch {
     return unchecked()
   }
 }
+
+/** A function that says whether the deadline has passed: never, without one. */
+const lateness = (deadline) => (typeof deadline === 'number' ? () => Date.now() > deadline : () => false)
 
 /**
  * askDecision for a command the policy's ignore patterns may skip: null when one of them matches it. It never throws: an
  * ignore pattern that throws gives the UNCHECKED ask too. A command longer than MAX_IGNORE_TEXT is not tested against
- * them, so none skips it.
+ * them, so none skips it. deadline: as for askDecision, checked before each ignore pattern too.
  */
-export function commandDecision(command, policy = DEFAULT_POLICY) {
+export function commandDecision(command, policy = DEFAULT_POLICY, { deadline } = {}) {
+  const late = lateness(deadline)
   try {
-    if (String(command ?? '').length <= MAX_IGNORE_TEXT && policy.ignore.some((rx) => rx.test(command))) return null
+    if (String(command ?? '').length <= MAX_IGNORE_TEXT) {
+      for (const rx of policy.ignore) {
+        if (late()) return unchecked()
+        if (rx.test(command)) return null
+      }
+    }
   } catch {
     return unchecked()
   }
-  return askDecision(command, policy)
+  return askDecision(command, policy, { deadline })
 }
 
-function decide(command, policy) {
+function decide(command, policy, late) {
   const { text, segs, incomplete: partial } = parseCommand(command)
   // The policy's rules run only on text up to MAX_RULE_TEXT characters; past it they are left out.
   const rules = text.length <= MAX_RULE_TEXT ? policy.rules : []
@@ -1100,6 +1114,7 @@ function decide(command, policy) {
   const seenBranches = new Set()
   const keep = (seen, v) => seen.has(v) || (seen.size < MAX_OWNER_DISTINCT && Boolean(seen.add(v)))
   for (const [name, test] of policy.detectors) {
+    if (late()) return unchecked()
     for (const s of segs) {
       if (!test(s, policy)) continue
       const f = at(name)
@@ -1108,7 +1123,11 @@ function decide(command, policy) {
       if (name === 'push-to-main') for (const b of protectedPushes(s, policy)) if (comparable(b) && keep(seenBranches, b)) f.branches.add(b)
     }
   }
-  for (const r of rules) if (r.rx.test(text)) at(r.category)
+  for (const r of rules) {
+    if (late()) return unchecked()
+    if (r.rx.test(text)) at(r.category)
+  }
+  if (late()) return unchecked()
   const categories = CATEGORIES.map(([k]) => k).filter((k) => found.has(k))
   // Part of the check was left out and nothing else asked: the part left out could have, so ask as UNCHECKED.
   if (incomplete && !categories.length) return unchecked()

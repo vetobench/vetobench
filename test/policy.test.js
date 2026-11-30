@@ -167,12 +167,19 @@ test('regexShape: scans at the start, repeats inside repeats and back-references
     '.{0,10}x', 'x.*y', '(?<name>a)b', '(?i:ab)c', '[^\\s]*deploy', '[^\\s;]*deploy', '[^ ]+x']) {
     assert.equal(regexShape(s)?.scanFirst, false, s)
   }
-  // Nested: a quantifier that repeats more than once (a fixed {n} too) over a group of varying width, or over overlapping alternatives.
-  for (const s of ['(a+)+b', '(\\w+\\s?)*$', '(?:x*)*', '(.|\\s)*', '(\\w|-)+z', '(?:a|.)*', '(?:.?){20}.{20}Z', '(\\d+\\.){3}\\d+', '(foo|ba)*',
-    'kubectl(?:\\s+-\\S+)*\\s+get\\b', '(?:.|\\n)+']) {
-    assert.equal(regexShape(s)?.nested, true, s)
+  // Nested: a quantifier that repeats more than once (a fixed {n} too) over a group whose rounds can split the same text in
+  // more than one way: it can match nothing, its alternatives can start with the same character (case folded under i), or
+  // its own repeats can run on into the next round.
+  for (const [s, flags = ''] of [['(a+)+b'], ['(\\w+\\s?)*$'], ['(?:x*)*'], ['(.|\\s)*'], ['(?:a|.)*'], ['(?:.?){20}.{20}Z'], ['(?:a|a)*Z'],
+    ['(?:a|A)*Z', 'i'], ['(?:.|\\n)+', 's'], ['(a\\w*b)*c'], ['(?:ab|a)*c'], ['kubectl(?:\\s+\\S*)*\\s+get\\b'], ['(?=(?:a|a)*Z)'],
+    ['(?:(?:a{1,100}){1,100})Z'], ['(?:a{0,1000}){0,1000}Z']]) {
+    assert.equal(regexShape(s, flags)?.nested, true, `${s} /${flags}`)
   }
-  for (const s of ['(?:\\S*/)?x', '(foo|bar)*', 'a+b+', '(?:ab){3}', '(?:sudo\\s+)?x']) assert.equal(regexShape(s)?.nested, false, s)
+  // Each character steers these: not nested.
+  for (const [s, flags = ''] of [['(?:\\S*/)?x'], ['(foo|bar)*'], ['a+b+'], ['(?:ab){3}'], ['(?:sudo\\s+)?x'], ['(\\d+\\.){3}\\d+'], ['(?:\\s+-\\S+)*'],
+    ['(?:-\\S+\\s+)*'], ['kubectl(?:\\s+-\\S+)*\\s+get\\b'], ['(foo|ba)*'], ['(\\w|-)+z'], ['(?:a|A)*Z'], ['(?:a|b)*Z', 'i'], ['(?:.|\\n)+']]) {
+    assert.equal(regexShape(s, flags)?.nested, false, `${s} /${flags}`)
+  }
   for (const s of ['(a)\\1', '(?<n>a)\\k<n>']) assert.equal(regexShape(s)?.backref, true, s)
   assert.equal(regexShape('[a-z]\\0')?.backref, false)
   assert.equal(regexShape('('.repeat(300) + ')'.repeat(300)), null, 'too deep to read')
@@ -183,6 +190,18 @@ test('regexShape: scans at the start, repeats inside repeats and back-references
     ['(?=.*a)(?=.*b).*c', 3, 1], ['.*(?:x|y).*', 2, 1], ['.*(?:x|.*).*', 3, 3]]) {
     assert.deepEqual([regexShape(s).repeats, regexShape(s).broadRun], [repeats, run], s)
   }
+  // The longest run of repeats with nothing between them that they cannot share: a literal, or a required term no repeat of
+  // the run can match, ends it. \s+\S+\s+ are three runs of one; a*b*a* is a run of two (b* can match nothing).
+  for (const [s, run, broad] of [['^pytest\\s+-q\\s+\\S+\\s+--maxfail=\\d+\\s+\\S+', 1, 1], ['\\s*\\S*\\s*', 2, 2], ['a*b*a*', 2, 0],
+    ['a*b?c+d{2}e{1,3}f{2,}', 1, 0], ['.*.*.*x*Z', 4, 3], ['\\d*\\d*\\d*', 3, 0], ['git\\s+push\\s+(?:-\\S+\\s+)*origin\\s+\\S+', 2, 1]]) {
+    assert.deepEqual([regexShape(s).repeatRun, regexShape(s).broadRun], [run, broad], s)
+  }
+  // Broad: property escapes (with the u flag) and classes that cover half of ASCII or more.
+  for (const [s, flags = ''] of [['\\p{L}*\\p{L}*\\p{L}*\\p{L}*Z', 'u'], ['[\\x00-\\x7f]*'.repeat(4) + 'Z'], ['[\\u0000-\\uffff]*'.repeat(4) + 'Z'],
+    ['[!-~]*'.repeat(4) + 'Z']]) {
+    assert.equal(regexShape(s, flags).broadRun, 4, s)
+  }
+  assert.equal(regexShape('[a-z]*'.repeat(4) + 'Z').broadRun, 0)
 })
 
 test('cost: slow rule and pattern shapes are flagged by reference; a pattern that can take exponential time is not run', () => {
@@ -214,6 +233,79 @@ test('cost: slow rule and pattern shapes are flagged by reference; a pattern tha
   const many = checkPolicy({ rules: Array.from({ length: MANY_RULES + 1 }, (_, i) => ({ match: `tool${i}\\s+run` })) })
   assert.deepEqual(codes(many, 'cost'), [['rules', 'many-rules']])
   assert.equal(codes(checkPolicy({ rules: Array.from({ length: MANY_RULES }, (_, i) => ({ match: `tool${i}` })) }), 'cost').length, 0)
+})
+
+test('regexShape: how the time can grow with a long command, as a rule (after command starts) and tried at every position', () => {
+  const growth = (s, flags = '') => {
+    const g = regexShape(s, flags)
+    return [g.shared.rule, g.shared.unanchored, g.spread.rule, g.spread.unanchored, g.chain.rule, g.chain.unanchored]
+  }
+  for (const [s, want, flags = ''] of [
+    // Repeats side by side over characters they share: one power of the length per repeat, plus one when the shared text
+    // can hold the next start (a ; or a | for a rule, the first character for a pattern tried everywhere).
+    ['a*a*a*b', [3, 4, 3, 4, 0, 2]], ['foo\\S*\\S*bar', [3, 3, 3, 3, 1, 1]], ['foo[^;]*[^;]*bar', [3, 3, 3, 3, 1, 1]],
+    ['[^;]*[^;]*;foo', [3, 3, 3, 3, 1, 1]],
+    // a+ and the a* after it cannot hold a command start: quick as a rule, not tried at every position.
+    ['aa*a*b', [2, 3, 2, 3, 0, 1]], ['foo\\w*\\w*bar', [2, 3, 2, 3, 0, 1]],
+    // \s and . share only blanks: no line break, so no command start (and not the k of kubectl).
+    ['kubectl\\s+(apply|delete)\\s+.*prod', [2, 2, 2, 2, 0, 0]], ['foo\\s*\\s*bar', [2, 2, 2, 2, 0, 0]],
+    ['kubectl\\s+(apply|delete)\\s+.*prod', [2, 2, 2, 2, 0, 0], 's'],
+    // Kept apart by short literal text they can also match: spread, not shared.
+    ['foo.*bar.*baz', [0, 0, 3, 3, 0, 0]], ['foo.*b.*c', [0, 0, 3, 3, 0, 0]], ['foo\\S*bar\\S*baz', [0, 0, 3, 3, 0, 0]],
+    ['a.*a.*a.*b', [0, 0, 4, 4, 0, 0]], ['(?:\\S*/)?foo.*bar', [0, 0, 3, 3, 0, 0]],
+    // More than SHORT_GAP characters between them, or text they cannot match: not a run.
+    ['foo.*abcdefghi.*baz', [0, 0, 0, 0, 0, 0]], ['(?:\\S*/)?deploy\\.sh\\s+prod\\b', [0, 0, 0, 0, 0, 0]], ['foo\\S*\\sbar\\S*baz', [0, 0, 0, 0, 0, 0]],
+    // ^ at the start leaves a rule one place to start (without the m flag).
+    ['^foo\\S*\\S*bar', [2, 3, 2, 3, 0, 1]], ['^foo\\S*\\S*bar', [3, 3, 3, 3, 1, 1], 'm'],
+    // A chain of optional repeats after a repeat that can start again at many places.
+    ['aaa+b*c*d*Q', [0, 0, 0, 0, 0, 3]], ['aa(?:a|b)*c*d*Q', [0, 0, 0, 0, 0, 2]], ['aaa+[b-d]*[e-g]*[h-j]*Q', [0, 0, 0, 0, 0, 3]],
+    ['aaa+\\s*[;&]*[|]*Q', [0, 0, 0, 0, 0, 3]], ['aaa+b*', [0, 0, 0, 0, 0, 0]], ['(?:aaa+b*c*)', [0, 0, 0, 0, 0, 0]],
+    // The rules the docs recommend: nothing.
+    ['^git\\s+push\\b.*\\bmain\\b', [0, 0, 0, 0, 0, 0]], ['\\bterraform\\s+(apply|destroy)\\b', [0, 0, 0, 0, 0, 0]],
+    ['psql\\b.*\\b(update|delete|insert)\\b', [0, 0, 0, 0, 0, 0]], ['^aws\\s+s3\\s+rm\\b', [0, 0, 0, 0, 0, 0]],
+    ['(?:^|[;&|]\\s*)npm\\s+publish\\b', [0, 0, 0, 0, 0, 0]],
+  ]) assert.deepEqual(growth(s, flags), want, `${s} /${flags}`)
+  // Large sources are read in linear time.
+  const t0 = Date.now()
+  for (const s of ['a*b*'.repeat(16000), 'x.*'.repeat(21000), '(?:a*|b*)*'.repeat(6000), '[a-z]*[0-9]*'.repeat(5000)]) assert.ok(regexShape(s))
+  assert.ok(Date.now() - t0 < 4000, `${Date.now() - t0} ms`)
+})
+
+test('cost on long commands: shared repeats, spread repeats and repeat chains warn, by reference, and still run', () => {
+  const rules = ['a*a*a*b', 'foo\\S*\\S*bar', 'foo[^;]*[^;]*bar', 'foo.*bar.*baz', 'foo.*b.*c', 'foo\\S*bar\\S*baz', 'foo[^;]*bar[^;]*baz',
+    'aaa+b*c*d*Q', 'aa*a*b', 'kubectl\\s+(apply|delete)\\s+.*prod']
+  const r = checkPolicy({ rules: rules.map((match) => ({ match })) })
+  assert.deepEqual(codes(r, 'cost'), [['rules[0]', 'shared-repeats'], ['rules[1]', 'shared-repeats'], ['rules[2]', 'shared-repeats'],
+    ['rules[3]', 'spread-repeats'], ['rules[4]', 'spread-repeats'], ['rules[5]', 'spread-repeats'], ['rules[6]', 'spread-repeats']])
+  // Warnings only: the check runs them all, and the file passes.
+  assert.deepEqual(r.notRun.rules, { ref: null, refs: 0 })
+  assert.equal(r.pass, true)
+  assert.equal(r.findings.find((f) => f.ref === 'rules[0]').text, 'has repeats side by side that can match the same characters (such as \\S*\\S* or ' +
+    'a*a*a*): on a crafted command of up to 4 KiB its time can grow as the cube of the length or faster, and the hook cannot stop a pattern once ' +
+    'it runs: it can run past its timeout, and Claude Code then runs the command unchecked')
+  assert.match(r.findings.find((f) => f.ref === 'rules[3]').text, /^has repeats kept apart only by short literal text that they can also match /)
+  // Tried at every position (an anywhere rule, an ignore pattern), a+ and a* can start again inside each other's text.
+  const anywhere = checkPolicy({ rules: [{ match: 'aa*a*b', anywhere: true }, { match: 'foo\\w*\\w*bar', anywhere: true }] })
+  assert.deepEqual(codes(anywhere, 'cost'), [['rules[0]', 'shared-repeats'], ['rules[1]', 'shared-repeats']])
+  // A chain of optional repeats: on an ignore pattern (commands of up to 32 KiB) from two; one is fine. On a rule (up to
+  // 4 KiB) only a long chain, and only where the repeat before it can start again at many places.
+  const ignore = checkPolicy({ ignore: ['aaa+b*c*Q', 'aa(?:a|b)*c*d*Q', 'aaa+\\s*[;&]*[|]*Q', 'aaa+b*Q', 'zz-selftest\\s+\\S*$'] })
+  assert.deepEqual(codes(ignore, 'cost'), [['ignore[0]', 'repeat-chain'], ['ignore[1]', 'repeat-chain'], ['ignore[2]', 'repeat-chain']])
+  assert.match(ignore.findings[0].text, /^has a repeat followed by 2 optional repeats \(such as a\+b\*c\*\), which are tried again at every character the repeat gives back: on a crafted command of up to 32 KiB/)
+  const chain = `aaa+${[...'bcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPRSTUVWXYZ0123456789'].slice(0, 40).map((c) => `${c}*`).join('')}Q`
+  assert.deepEqual(codes(checkPolicy({ rules: [{ match: chain }, { match: chain, anywhere: true }] }), 'cost'), [['rules[1]', 'repeat-chain']])
+  // The rules the docs recommend, and ordinary ones, do not warn.
+  const fine = ['^git\\s+push\\b.*\\bmain\\b', '\\bterraform\\s+(apply|destroy)\\b', 'psql\\b.*\\b(update|delete|insert)\\b', '^aws\\s+s3\\s+rm\\b',
+    '(?:^|[;&|]\\s*)npm\\s+publish\\b', 'kubectl\\s+(apply|delete)\\s+.*prod', '(?:\\S*/)?deploy\\.sh\\s+prod\\b', 'curl\\b.*-X\\s*(POST|PUT|DELETE)',
+    'git\\s+push\\s+(?:-\\S+\\s+)*origin\\s+\\S+', 'kubectl(?:\\s+-\\S+)*\\s+delete\\b', 'ssh\\s+\\S+\\s+.*sudo', 'make\\s+release\\b']
+  assert.deepEqual(codes(checkPolicy({ rules: fine.map((match) => ({ match })) }), 'cost'), [])
+  assert.deepEqual(codes(checkPolicy({ rules: fine.map((match) => ({ match, flags: 'is' })) }), 'cost'), [])
+  // One finding per pattern: a run that many-repeats or broad-repeats already names is not named again.
+  assert.deepEqual(codes(checkPolicy({ rules: [{ match: 'foo.*.*.*bar' }, { match: 'a*a*a*a*a*b' }] }), 'cost'),
+    [['rules[0]', 'broad-repeats'], ['rules[1]', 'many-repeats']])
+  // Fixed text only: never the pattern.
+  const all = renderPolicyCheck(checkPolicy({ rules: [{ match: 'zqx\\S*\\S*zqy' }], ignore: ['zqx+b*c*Q'] }), '9')
+  assert.ok(!all.includes('zqx') && !all.includes('zqy'), all)
 })
 
 test('owners: near a limit, the same or a similar label, entries that can never match or never win', () => {
@@ -459,7 +551,13 @@ test('slow shapes are reported and not run, and the check stays quick; realistic
     { ignore: ['(?:.?){20}.{20}Z'] },
     { ignore: [`${'[\\w./:-]*'.repeat(14)}Z`] },
     { ignore: ['(.|\\s)*'] },
-    { ignore: ['(?:.|\\n)+'] },
+    { ignore: ['(?:.|\\s)+'] },
+    { ignore: ['(?:a|a)*Z'], prodHosts: [`${'a'.repeat(34)}.example.com`] },
+    { ignore: ['(?:a|a)*Z'], branches: ['a'.repeat(34)] },
+    { rules: [{ match: '(?:a|A)*Z', flags: 'i' }], prodHosts: [`${'a'.repeat(34)}.example.com`] },
+    { rules: [{ match: '\\p{L}*\\p{L}*\\p{L}*\\p{L}*Z', flags: 'u' }] },
+    { ignore: [`${'[\\x00-\\x7f]*'.repeat(4)}Z`] },
+    { ignore: [`${'[\\u0000-\\uffff]*'.repeat(4)}Z`] },
   ]
   for (const policy of slow) {
     const t0 = Date.now()
@@ -494,10 +592,18 @@ test('slow shapes are reported and not run, and the check stays quick; realistic
   }
   // A rule of that shape is run: one that matches a harmless made-up command is named.
   assert.equal(harmlessOf(checkPolicy({ rules: [{ match: 'kubectl\\s+(get|apply)\\s+.*pods' }] }), 'k8s-read').text, 'asks, through rules[0]')
+  // Repeats that each character steers are run, and cost nothing to flag: a test runner's ignore pattern, options before a
+  // remote, a version number.
+  const benign = checkPolicy({ ignore: ['^pytest\\s+-q\\s+\\S+\\s+--maxfail=\\d+\\s+\\S+', '^make\\s+v(\\d+\\.){3}\\d+'],
+    rules: [{ match: 'git\\s+push\\s+(?:-\\S+\\s+)*origin\\s+\\S+' }, { match: 'kubectl(?:\\s+-\\S+)*\\s+delete\\b' }] })
+  assert.deepEqual(codes(benign, 'cost'), [])
+  assert.deepEqual(benign.notRun, { rules: { ref: null, refs: 0 }, ignore: { ref: null, refs: 0 } })
+  assert.equal(benign.pass, true)
+  assert.ok(benign.coverage.every((c) => c.level !== '?'))
 })
 
 test('an ignore pattern the check does not run: every row it could silence cannot tell, which is a problem', () => {
-  for (const ignore of [['(.|\\s)*'], ['(?:.|\\n)+']]) {
+  for (const ignore of [['(.|\\s)*'], ['(?:.|\\s)+']]) {
     const r = checkPolicy({ ignore })
     // hook run is silent on a push to main: the pattern silences it.
     assert.equal(commandDecision('git push origin main', compilePolicy({ ignore })), null)
@@ -517,7 +623,7 @@ test('an ignore pattern the check does not run: every row it could silence canno
 })
 
 test('a rule the check does not run: the harmless commands say it cannot tell', () => {
-  const policy = { rules: [{ match: 'kubectl(?:\\s+-\\S+)*\\s+get\\b' }] }
+  const policy = { rules: [{ match: 'kubectl(?:\\s+\\S*)*\\s+get\\b' }] }
   const r = checkPolicy(policy)
   assert.deepEqual(codes(r, 'cost'), [['rules[0]', 'nested-repeat']])
   assert.equal(r.pass, true, 'a warning, not a problem')
@@ -540,6 +646,37 @@ test('a switched-off category is off even when a rule of yours asks on its comma
   const o = checkPolicy({ disable: ['pr-merge', 'push-to-main'], prodHosts: ['db'], rules: [{ match: 'git|gh' }],
     owners: [{ owner: 'a', categories: ['pr-merge', 'push-to-main'] }, { owner: 'b', categories: ['prod-api-write'] }, { owner: 'c', categories: ['custom'] }] })
   assert.deepEqual(codes(o, 'owners'), [['owners[0]', 'never-asked'], ['owners[1]', 'never-asked']])
+})
+
+test('a work budget: many costly patterns that each pass the shape checks are not all run, and the check stays quick', () => {
+  // 32 production hosts and 32 branches give the most made-up commands; each pattern has three broad repeats in a row.
+  const prodHosts = Array.from({ length: 32 }, (_, i) => `h${i}.p${i}.example.com`)
+  const branches = Array.from({ length: 32 }, (_, i) => `rel${i}/*`)
+  assert.equal(sampleCommands({ prodHosts, branches }).length, 390)
+  for (const [field, n] of [['ignore', 25], ['ignore', 200], ['rules', 1000]]) {
+    const list = Array.from({ length: n }, (_, i) => `.*.*.*x*Q${i}`)
+    const raw = { prodHosts, branches, [field]: field === 'rules' ? list.map((match) => ({ match })) : list }
+    const t0 = Date.now()
+    const r = checkPolicy(raw)
+    renderPolicyCheck(r, '9')
+    const ms = Date.now() - t0
+    assert.ok(ms < 8000, `${field} × ${n}: ${ms} ms`)
+    // The same patterns run on every machine: the first ones that fit, by fixed weights, never by a clock.
+    const ran = field === 'ignore' ? 2 : 30
+    assert.equal(r.notRun[field].refs, n - ran, `${field} × ${n}`)
+    const refs = `${field}[${ran}], ${field}[${ran + 1}]`
+    assert.match(r.notRun[field].ref, new RegExp(`^${refs.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`))
+    const over = r.findings.filter((f) => f.code === 'over-budget')
+    assert.equal(over[0].ref, `${field}[${ran}]`)
+    assert.match(over[0].text, /would go past the check's work budget; so this check did not run it on its made-up commands$/)
+    // An ignore pattern left out could silence a command that asks: the rows cannot tell, as for a slow shape.
+    if (field === 'ignore') assert.equal(rowOf(r, 'push-to-main').level, '?')
+    assert.equal(r.pass, field !== 'ignore')
+  }
+  // Fewer made-up commands, more room: the same two ignore patterns, and more, run without hosts and branches.
+  assert.equal(checkPolicy({ ignore: Array.from({ length: 25 }, (_, i) => `.*.*.*x*Q${i}`) }).notRun.ignore.refs, 0)
+  // Cheap patterns cost little: a thousand literal ones all run.
+  assert.equal(checkPolicy({ prodHosts, branches, ignore: Array.from({ length: 1000 }, (_, i) => `^tool${i}\\b`) }).notRun.ignore.refs, 0)
 })
 
 test('many ignore patterns: no RangeError, a warning, and every list capped in the text and in --json', () => {
