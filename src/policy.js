@@ -310,30 +310,47 @@ const LEFT_OUT = '; so this check did not run it on its made-up commands'
 const ENGINE_TEXT = 'cannot run in the regular expression engine (too long or too complex): hook run would ask about every command it ' +
   'checks, as a command vetobench could not check'
 
-/** The cost findings of one pattern that runs in the engine. Returns true when the check must not run it on its made-up
- * commands (runsShape false): a shape that can take very long even on a short command, or one it cannot read. */
-function shapeFindings(out, ref, src, kind) {
-  const s = regexShape(src)
+/**
+ * The check's work budget, in estimated milliseconds on the machine its weights were measured on (an Apple M3 Ultra, Node
+ * 25): a pattern the check runs costs RUN_COST[kind][r] for REFERENCE_COMMANDS made-up commands (scaled to the number it
+ * has), where r is its longest run of repeats that can share text (repeatRun, at most one more than its run of broad
+ * ones). A pattern that would go past the budget is not run, like a slow shape; the ones after it still run if they fit.
+ * The weights are fixed numbers, never timed, so the same file gives the same findings on every machine. Unanchored:
+ * ignore patterns and anywhere rules, tried at every position; anchored: rules, tried at command starts.
+ */
+export const CHECK_BUDGET = 3000
+const RUN_COST = { unanchored: [0.5, 4, 25, 300, 1200], rule: [0.5, 1, 3, 30, 100] }
+const REFERENCE_COMMANDS = 390
+const runCost = (s, kind, commands) => RUN_COST[kind === 'rule' ? 'rule' : 'unanchored'][Math.min(s.repeatRun, s.broadRun + 1, 4)] *
+  (commands / REFERENCE_COMMANDS)
+
+/** The cost findings of one pattern that runs in the engine: { skip, shape }. skip: the check must not run it on its
+ * made-up commands (runsShape false): a shape that can take very long even on a short command, or one it cannot read. */
+function shapeFindings(out, ref, src, kind, flags, shapes) {
+  // The same source with the same flags has the same shape: read it once.
+  const key = `${flags}/${src}`
+  if (!shapes.has(key)) shapes.set(key, regexShape(src, flags))
+  const s = shapes.get(key)
   if (!s) {
     out.push(finding('cost', 'warn', ref, 'shape-unread', `has a shape vetobench could not read (it may be too long or too deeply nested)${LEFT_OUT}`))
-    return true
+    return { skip: true, shape: null }
   }
   const run = runsShape(s)
   if (s.scanFirst) out.push(finding('cost', 'warn', ref, 'scan-first', SCAN_TEXT[kind]))
   if (s.nested) {
-    out.push(finding('cost', 'warn', ref, 'nested-repeat', 'has a repeat over a group that can match texts of different widths, or over ' +
-      'alternatives that can match the same text (such as (a+)+ or (?:.?){20}), which can backtrack for a very long time on some ' +
+    out.push(finding('cost', 'warn', ref, 'nested-repeat', 'has a repeat over a group whose rounds can split the same text in more than one ' +
+      'way (such as (a+)+, (?:a|a)* or (?:.?){20}), which can backtrack for a very long time on some ' +
       `commands${LEFT_OUT}`))
   }
   if (s.backref) out.push(finding('cost', 'warn', ref, 'backref', `uses a back-reference (such as \\1), which can make matching slow on some commands${LEFT_OUT}`))
-  if (s.repeats > MAX_REPEATS) {
-    out.push(finding('cost', 'warn', ref, 'many-repeats', `has ${num(s.repeats)} repeats of variable length (*, +, ?, {n,m}): the ways to try them ` +
-      `grow as a power of the command's length${LEFT_OUT}`))
+  if (s.repeatRun > MAX_REPEATS) {
+    out.push(finding('cost', 'warn', ref, 'many-repeats', `has ${num(s.repeatRun)} repeats of variable length (*, +, ?, {n,m}) with no literal ` +
+      `text between them: the ways to try them grow as a power of the command's length${LEFT_OUT}`))
   } else if (s.broadRun >= SLOW_RUN) {
     out.push(finding('cost', 'warn', ref, 'broad-repeats', `has ${num(s.broadRun)} repeats of broad classes (such as .*, \\S* or \\w+) with no ` +
       `literal text between them, which can backtrack for a very long time on a long command${run ? '' : LEFT_OUT}`))
   }
-  return !run
+  return { skip: !run, shape: s }
 }
 
 /**
@@ -363,14 +380,27 @@ function costFindings(raw, policy) {
         `not the other ${num(list.length - MAX_RUN_PATTERNS)}`))
     }
   }
-  rules.forEach((r, i) => {
-    if (broken.rules.has(i)) skipRules.add(i)
-    else if (shapeFindings(out, `rules[${i}]`, r.match, r.anywhere ? 'unanchored' : 'rule') || i >= MAX_RUN_PATTERNS) skipRules.add(i)
-  })
-  ignore.forEach((s, i) => {
-    if (broken.ignore.has(i)) skipIgnore.add(i)
-    else if (shapeFindings(out, `ignore[${i}]`, s, 'unanchored') || i >= MAX_RUN_PATTERNS) skipIgnore.add(i)
-  })
+  const commands = sampleCommands(raw, policy).length
+  const shapes = new Map()
+  let spent = 0
+  /** Whether the check runs a pattern it may run by shape: only while its cost fits in what is left of the budget. */
+  const fits = (ref, shape, kind) => {
+    const cost = runCost(shape, kind, commands)
+    if (spent + cost <= CHECK_BUDGET) {
+      spent += cost
+      return true
+    }
+    out.push(finding('cost', 'warn', ref, 'over-budget', 'is one costly pattern too many for this check: with the others before it, running it on ' +
+      `every made-up command would go past the check's work budget${LEFT_OUT}`))
+    return false
+  }
+  const check = (ref, src, kind, flags, i, broke, skip) => {
+    if (broke) { skip.add(i); return }
+    const { skip: slow, shape } = shapeFindings(out, ref, src, kind, flags, shapes)
+    if (slow || i >= MAX_RUN_PATTERNS || !fits(ref, shape, kind)) skip.add(i)
+  }
+  rules.forEach((r, i) => check(`rules[${i}]`, r.match, r.anywhere ? 'unanchored' : 'rule', r.flags ?? '', i, broken.rules.has(i), skipRules))
+  ignore.forEach((s, i) => check(`ignore[${i}]`, s, 'unanchored', '', i, broken.ignore.has(i), skipIgnore))
   return { out, skipRules, skipIgnore, broken }
 }
 
