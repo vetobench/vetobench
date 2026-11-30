@@ -96,6 +96,16 @@ jobs:
           printf '{"permissions":{"allow":["Bash(python3:*)","Bash(git status)"]}}\n' > "$RUNNER_TEMP/h/.claude/settings.json"
           offline env HOME="$RUNNER_TEMP/h" node bin/vetobench.js fix test/fixtures/projects --json
           offline env HOME="$RUNNER_TEMP/h" node bin/vetobench.js fix test/fixtures/projects --write
+          # policy check: the clean synthetic policy passes; one whose ignore pattern silences pushes to main must exit 1
+          # and say why (exit 1 alone could be a crash)
+          out=$(offline node bin/vetobench.js policy check test/fixtures/policy/clean.json)
+          printf '%s\n' "$out" | grep -qF 'policy check: no problems'
+          out=$(offline node bin/vetobench.js policy check test/fixtures/policy/clean.json --json)
+          printf '%s' "$out" | grep -q '"pass": true'
+          status=0
+          out=$(offline node bin/vetobench.js policy check test/fixtures/policy/silenced.json) || status=$?
+          test "$status" -eq 1
+          printf '%s\n' "$out" | grep -qF 'silenced by ignore[0]'
           # check-settings: clean settings pass, risky ones must fail
           offline node bin/vetobench.js check-settings test/fixtures/check-settings/clean.json --json
           if offline node bin/vetobench.js check-settings test/fixtures/check-settings/risky.json; then

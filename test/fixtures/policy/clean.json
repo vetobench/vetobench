@@ -1,0 +1,15 @@
+{
+  "localHosts": ["*.dev.example.internal"],
+  "prodHosts": ["*.prod.example.internal", "api.example.internal"],
+  "branches": ["main", "master", "release/*"],
+  "rules": [
+    { "category": "prod-host-write", "match": "(?:\\S*/)?deploy\\.sh\\s+prod\\b" },
+    { "category": "ci-trigger", "match": "make\\s+release\\b", "flags": "i" }
+  ],
+  "ignore": ["^my-guard-selftest\\b"],
+  "owners": [
+    { "owner": "data team", "categories": ["remote-sql-write"], "hosts": ["db.*.prod.example.internal"] },
+    { "owner": "platform on-call", "categories": ["infra-apply", "k8s-write", "prod-host-write"] },
+    { "owner": "release manager", "branches": ["main", "release/*"] }
+  ]
+}

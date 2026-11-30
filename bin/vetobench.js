@@ -18,6 +18,7 @@ import { mcpCommand } from '../src/mcp.js'
 import { graphCommand } from '../src/graph.js'
 import { scrubCommand } from '../src/scrub.js'
 import { headlessCommand } from '../src/headless.js'
+import { policyCommand } from '../src/policy.js'
 
 // One source of truth: the version in package.json (the release workflow checks the tag against it).
 const VERSION = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version
@@ -41,6 +42,8 @@ Usage: npx vetobench [transcripts-dir] [--since YYYY-MM-DD] [--until YYYY-MM-DD]
   drift             who approved your agent's actions, week by week (vetobench drift --help)
   doctor            a checkup of your permission settings in counts; --ci exits 1 on a high finding (vetobench doctor --help)
   hook              have Claude Code ask you before the commands replay counts; a dry run unless --write (vetobench hook --help)
+  policy check FILE check a replay or hook policy file before you install it: which categories still ask, slow
+                    patterns, owners that never match; exits 1 on a problem (vetobench policy --help)
   mcp               your MCP servers, the rules that allow their tools, and who approved their calls (vetobench mcp --help)
   graph             a local HTML report of who approved your agent's actions, day by day (vetobench graph --help)
   scrub             redact secrets left in plain text in your transcripts; a dry run unless --write (vetobench scrub --help)
@@ -225,6 +228,12 @@ async function main() {
     // `hook run` is the Claude Code hook itself: it prints the "ask" JSON or nothing, and always exits 0.
     const { text, code } = await hookCommand(process.argv.slice(3), { version: VERSION, home: homedir(), cwd: process.cwd(), stdin: () => process.stdin })
     if (text) console.log(text)
+    process.exitCode = code
+    return
+  }
+  if (process.argv[2] === 'policy') {
+    const { text, code } = policyCommand(process.argv.slice(3), { version: VERSION, cwd: process.cwd() })
+    console.log(text)
     process.exitCode = code
     return
   }

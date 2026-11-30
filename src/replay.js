@@ -774,7 +774,7 @@ const OWNER_LABEL_TEXT = '1 to 40 characters: letters, digits, spaces (not at ei
 
 // Owners are matched on text the agent writes, and the hook has seconds before Claude Code gives up on it and runs the
 // command unchecked. So owner matching uses no regular expression: category names, plain substrings (String includes)
-// and `*` globs matched part by part, each linear in its input, with every input and list bounded below. A label then
+// and `*` globs matched part by part without backtracking, with every input and list bounded below. A label then
 // never costs the ask, and a replay gives the same owners on every machine.
 /** Owners are looked up only for commands up to this many characters; a longer command's ask has no owner. */
 export const MAX_OWNER_COMMAND = 4096
@@ -786,22 +786,24 @@ export const MAX_OWNER_DISTINCT = 32
 /** At most this many owners entries; per entry, at most this many host and branch patterns together, each of at most
  * this many characters with at most this many `*`, and at most this many contains strings of at most this many characters. */
 export const MAX_OWNERS = 64
-const MAX_OWNER_PATTERNS = 16
+export const MAX_OWNER_PATTERNS = 16
 const MAX_OWNER_PATTERN_LENGTH = 64
 const MAX_OWNER_STARS = 2
-const MAX_CONTAINS = 8
+export const MAX_CONTAINS = 8
 const MAX_CONTAINS_LENGTH = 64
 
 const LINE_BREAKS = ['\n', '\r', ' ', ' ']
-/** A host or branch owners may compare: on one line (so a glob's `*` means what globRx's `.*` means) and not too long. */
+/** A host or branch owners may compare: on one line (so a glob's `*` means what it means in localHosts, prodHosts and
+ * branches, where it takes no line break) and not too long. */
 const comparable = (t) => t.length <= MAX_OWNER_TARGET && !LINE_BREAKS.some((c) => t.includes(c))
 
 /**
  * A `*` glob as a function, without a regular expression: the text before the first `*` must start the value, the text
  * after the last must end it, and each part between must follow in order (the leftmost fit is always the right one).
- * Linear in the value. ignoreCase compares both in lowercase. For a comparable value it gives globRx's answers on ASCII;
- * for a few Unicode letter variants (µ and μ, ς and σ, and the like), which the `i` flag folds together and lowercase
- * keeps apart, it is stricter, so an owner label can be missing where prodHosts matches.
+ * Linear in the value. ignoreCase compares both in lowercase. For a comparable value it gives the answers of the policy's
+ * own host and branch patterns (globPattern) on ASCII; for a few Unicode letter variants (µ and μ, ς and σ, and the like),
+ * which the `i` flag folds together and lowercase keeps apart, it is stricter, so an owner label can be missing where
+ * prodHosts matches.
  */
 function globMatcher(pattern, ignoreCase) {
   const parts = (ignoreCase ? pattern.toLowerCase() : pattern).split('*')
@@ -823,11 +825,74 @@ function globMatcher(pattern, ignoreCase) {
   }
 }
 
-const globRx = (s, flags) => new RegExp('^' + s.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*') + '$', flags)
+// localHosts, prodHosts and branches were regular expressions up to 0.4.0, each `*` a `.*` between ^ and $:
+//   new RegExp('^' + s.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*') + '$', flags)
+// (flags 'i' for hosts, after s.toLowerCase(); test/replay-glob.test.js keeps that form to compare with). A pattern with
+// many `*` then backtracked in time that grew as a power of the name's length, in the hook as well. They are now matched
+// part by part, with no backtracking across `*` (each literal part is found with indexOf, so at most name × part), with the same answers: `*` takes any run of code units but a line break
+// (\n, \r, U+2028, U+2029, which `.` leaves out), everything else is literal, and hosts compare case as the `i` flag does.
+
+const FOLDED = new Map()
+/** One UTF-16 code unit as a regular expression with the `i` flag and without `u` compares it (Canonicalize in the
+ * ECMAScript spec): its uppercase when that is one code unit, unless it would turn a non-ASCII character into ASCII. */
+function foldUnit(c) {
+  let f = FOLDED.get(c)
+  if (f === undefined) {
+    const u = c.toUpperCase()
+    f = u.length === 1 && !(c.charCodeAt(0) >= 128 && u.charCodeAt(0) < 128) ? u : c
+    FOLDED.set(c, f)
+  }
+  return f
+}
+let lastFold = ['', '']
+/** A string with each code unit folded by foldUnit: two strings are equal under the `i` flag when their folds are. */
+function caseFold(s) {
+  if (s === lastFold[0]) return lastFold[1]
+  let f = ''
+  if (/^[\x00-\x7f]*$/.test(s)) f = s.toUpperCase()
+  else for (let i = 0; i < s.length; i++) f += foldUnit(s[i])
+  lastFold = [s, f]
+  return f
+}
+
+const isBreak = (code) => code === 10 || code === 13 || code === 0x2028 || code === 0x2029
+
+/**
+ * A localHosts, prodHosts or branches pattern as an object with test(value), without a regular expression. The text
+ * before the first `*` must start the value, the text after the last must end it, each part between must follow in
+ * order, and no stretch a `*` takes may hold a line break. Each part is placed at its first fit: a later fit of a part
+ * without a line break only leaves less room, and a part with one has at most one fit the stretch before it allows. Linear
+ * in the value. fold: how both sides are compared (caseFold for hosts, as is for branches).
+ */
+function globPattern(pattern, fold) {
+  const parts = fold(pattern).split('*')
+  const first = parts[0]
+  const last = parts[parts.length - 1]
+  const middle = parts.slice(1, -1)
+  const test = (value) => {
+    const v = fold(String(value))
+    if (parts.length === 1) return v === first
+    if (v.length < first.length + last.length || !v.startsWith(first) || !v.endsWith(last)) return false
+    const lines = LINE_BREAKS.some((c) => v.includes(c))
+    const clear = (from, to) => {
+      if (lines) for (let i = from; i < to; i++) if (isBreak(v.charCodeAt(i))) return false
+      return true
+    }
+    const end = v.length - last.length
+    let at = first.length
+    for (const part of middle) {
+      const k = v.indexOf(part, at)
+      if (k < 0 || k + part.length > end || !clear(at, k)) return false
+      at = k + part.length
+    }
+    return clear(at, end)
+  }
+  return { test }
+}
 /** Host and context patterns (localHosts, prodHosts): `*` is a wildcard, case is ignored. */
-const hostPatterns = (list) => list.map((s) => globRx(s.toLowerCase(), 'i'))
+const hostPatterns = (list) => list.map((s) => globPattern(s.toLowerCase(), caseFold))
 /** Branch patterns (branches): `*` is a wildcard, case counts. */
-const branchPatterns = (list) => list.map((s) => globRx(s, ''))
+const branchPatterns = (list) => list.map((s) => globPattern(s, (v) => v))
 
 function regex(src, flags, where) {
   try { return new RegExp(src, flags) } catch { throw new Error(`policy: ${where} is not a valid regular expression`) }
@@ -1207,13 +1272,16 @@ function readFlagFile(path, flag) {
   try { return readFileSync(path, 'utf8') } catch { throw new Error(`cannot read the ${flag} file`) }
 }
 
-export function loadPolicy(path, opts = {}) {
-  let raw
-  try { raw = JSON.parse(readFlagFile(path, '--policy')) } catch (e) {
+/** A policy file, parsed but not compiled. Errors name the file by its role (flag), never its path or content. */
+export function readPolicyFile(path, flag = '--policy') {
+  try { return JSON.parse(readFlagFile(path, flag)) } catch (e) {
     // JSON.parse messages quote the input: never pass them on.
-    throw e.message.startsWith('cannot read') ? e : new Error('policy: the --policy file is not valid JSON')
+    throw e.message.startsWith('cannot read') ? e : new Error(`policy: the ${flag} file is not valid JSON`)
   }
-  return compilePolicy(raw, opts)
+}
+
+export function loadPolicy(path, opts = {}) {
+  return compilePolicy(readPolicyFile(path), opts)
 }
 
 export function renderReplay(t, policy, version, fromFile = false) {

@@ -1,0 +1,7 @@
+{
+  "prodHosts": ["*.prod.example.internal"],
+  "rules": [
+    { "match": ".*deploy\\.sh\\s+prod" }
+  ],
+  "ignore": ["git\\s+push"]
+}
