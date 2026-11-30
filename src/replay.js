@@ -786,10 +786,10 @@ export const MAX_OWNER_DISTINCT = 32
 /** At most this many owners entries; per entry, at most this many host and branch patterns together, each of at most
  * this many characters with at most this many `*`, and at most this many contains strings of at most this many characters. */
 export const MAX_OWNERS = 64
-const MAX_OWNER_PATTERNS = 16
+export const MAX_OWNER_PATTERNS = 16
 const MAX_OWNER_PATTERN_LENGTH = 64
 const MAX_OWNER_STARS = 2
-const MAX_CONTAINS = 8
+export const MAX_CONTAINS = 8
 const MAX_CONTAINS_LENGTH = 64
 
 const LINE_BREAKS = ['\n', '\r', ' ', ' ']
@@ -1207,13 +1207,16 @@ function readFlagFile(path, flag) {
   try { return readFileSync(path, 'utf8') } catch { throw new Error(`cannot read the ${flag} file`) }
 }
 
-export function loadPolicy(path, opts = {}) {
-  let raw
-  try { raw = JSON.parse(readFlagFile(path, '--policy')) } catch (e) {
+/** A policy file, parsed but not compiled. Errors name the file by its role (flag), never its path or content. */
+export function readPolicyFile(path, flag = '--policy') {
+  try { return JSON.parse(readFlagFile(path, flag)) } catch (e) {
     // JSON.parse messages quote the input: never pass them on.
-    throw e.message.startsWith('cannot read') ? e : new Error('policy: the --policy file is not valid JSON')
+    throw e.message.startsWith('cannot read') ? e : new Error(`policy: the ${flag} file is not valid JSON`)
   }
-  return compilePolicy(raw, opts)
+}
+
+export function loadPolicy(path, opts = {}) {
+  return compilePolicy(readPolicyFile(path), opts)
 }
 
 export function renderReplay(t, policy, version, fromFile = false) {

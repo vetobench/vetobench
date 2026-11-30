@@ -411,7 +411,7 @@ test('hook test: a broken policy fails (the guard is off) without printing its p
     const missing = await check(t)
     assert.equal(missing.code, 1)
     assert.equal(textOf(missing, 'policy'), 'the file cannot be used (cannot read the --policy file): the hook fails open, so the guard is off')
-    assert.match(missing.text, /vetobench replay --policy FILE/)
+    assert.match(missing.text, /vetobench policy check FILE/)
     assert.equal(levelOf(missing, 'asks'), '')
 
     for (const [content, why] of [[`{ "rules": [ "${LEAK}"`, 'policy: the --policy file is not valid JSON'],
@@ -436,7 +436,7 @@ test('hook test: a broken policy fails (the guard is off) without printing its p
         `its owners cannot be used (${why}`), textOf(r, 'policy'))
       assert.match(textOf(r, 'policy'), /\), so the hook asks without owner labels$/)
       assert.equal(levelOf(r, 'asks'), 'ok')
-      assert.match(r.text, /vetobench replay --policy FILE/)
+      assert.match(r.text, /vetobench policy check FILE/)
     }
 
     for (const content of [{ disable: ['push-to-main'] }, { ignore: ['origin'] }, { branches: [`${LEAK}-trunk`] }]) {

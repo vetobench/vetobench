@@ -899,7 +899,7 @@ function refusalText(plan) {
       `\`vetobench hook install${flag}\`.`]
     case 'not-global': return ['The hook needs a lasting install, and this copy of vetobench is not the global one. Install it with',
       `\`npm install -g vetobench\`, then run \`vetobench hook install${flag}\`.`]
-    case 'policy': return [`The policy file cannot be used (${plan.detail}). Check it with \`vetobench replay --policy FILE\`.`]
+    case 'policy': return [`The policy file cannot be used (${plan.detail}). Check it with \`vetobench policy check FILE\`.`]
     case 'unreadable': return [`The settings file could not be read (${plan.detail}).`]
     case 'not-json': return ['The settings file is not plain JSON (it may hold comments, a BOM or a syntax error), so it was left alone.']
     case 'shape': return ['The file\'s "hooks" setting is not laid out the way Claude Code documents it, so it was left alone.']
@@ -928,6 +928,7 @@ export function renderHook(plan, res, version) {
         `${num(s.rules)} rule(s) of your own, ${num(s.localHosts)} local and ${num(s.prodHosts)} production host pattern(s)` +
         `${s.owners ? `, ${num(s.owners)} owner(s)` : ''}.`
         : `Policy: built-in (${DEFAULT_POLICY.summary.categories} categories). Add your own hosts and rules with --policy FILE.`)
+      if (s && !res) lines.push('`vetobench policy check FILE` shows which categories it still asks about, and patterns that slow the hook down.')
       lines.push('The hook runs node and your global vetobench directly, not through npx, and reads no transcripts.')
     } else {
       lines.push(`${res?.ok ? 'Removed' : 'Would remove'}: ${num(plan.found)} vetobench hook(s).`)
@@ -984,7 +985,7 @@ export function renderHookTest(r, version) {
     lines.push('', `To repair it, run \`vetobench hook uninstall --write${flag}\`, then \`vetobench hook install --write${flag}\`.`)
   }
   if (failed('policy') || r.checks.some((c) => c.label === 'policy' && /owners cannot be used/.test(c.text))) {
-    lines.push('', 'To see what is wrong with the policy, run `vetobench replay --policy FILE` with its file.')
+    lines.push('', 'To see what is wrong with the policy, run `vetobench policy check FILE` with its file.')
   }
   lines.push('')
   lines.push('This checks the setup; it does not start Claude Code. To see the prompt itself, ask your agent to run')
