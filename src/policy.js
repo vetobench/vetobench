@@ -4,8 +4,8 @@
 // to entries of the file (rules[3], owners[1]), never a rule, a pattern, a host, a branch or a command. It only reads the
 // file. Local only: nothing here touches the network or starts a program.
 import { resolve } from 'node:path'
-import { BUILT_IN, CATEGORIES, MAX_CONTAINS, MAX_FAST_RULES, MAX_OWNER_PATTERNS, MAX_OWNERS, MAX_RULE_TEXT, UNCHECKED, askDecision,
-  commandDecision, compilePolicy, fastRuleText, readPolicyFile } from './replay.js'
+import { BUILT_IN, CATEGORIES, FAST_RULE_TEXT, MAX_CONTAINS, MAX_FAST_RULES, MAX_OWNER_PATTERNS, MAX_OWNERS, MAX_RULE_TEXT, UNCHECKED,
+  askDecision, commandDecision, compilePolicy, fastRuleText, readPolicyFile } from './replay.js'
 import { MAX_REPEATS, SLOW_RUN, regexShape, runsShape } from './regex-shape.js'
 
 export { regexShape }
@@ -469,25 +469,31 @@ function ownerFindings(raw, policy, rows, broken) {
 
 const kib = (n) => `${num(n / 1024)} KiB`
 const SHORT_ONLY_TEXT = `runs only on commands of up to ${kib(MAX_RULE_TEXT)}: on a longer one the hook asks "Command vetobench could not ` +
-  'check" unless something else asks; to run it on longer commands, start it with literal text and use at most one open-ended repeat'
+  'check" unless something else asks; to run it on longer commands, start it with literal text and use at most one open-ended repeat, ' +
+  'with little after it'
 
 /**
  * Which rules run on long commands (more than MAX_RULE_TEXT characters, heredoc bodies cut out): { out, long }. A fast
- * rule (literal text first, at most one open-ended repeat: fastRule) runs on up to fastRuleText(count) characters, where
- * count is how many fast rules the policy has; the others on up to MAX_RULE_TEXT. long: null without rules, else
- * { limit, rules, fast, shortOnly: { ref, refs } }, limit being the longest command its rules run on. Each rule that
- * runs only on short commands is a note; so is a policy with more fast rules than the last tier allows, whose rules then
- * all do.
+ * rule (literal text first, at most one open-ended repeat, little after it: fastRule) runs on up to fastRuleText(count,
+ * cost) characters, where count is how many fast rules the policy has and cost what their costs add up to; the others on
+ * up to MAX_RULE_TEXT. long: null without rules, else { limit, rules, fast, cost, shortOnly: { ref, refs } }, limit
+ * being the longest command its rules run on. Each rule that runs only on short commands is a note; so is a policy with
+ * more fast rules, or a larger sum, than the last tier allows, whose rules then all do.
  */
 function longFindings(policy) {
   const out = []
   const n = policy.rules.length
   if (!n) return { out, long: null }
   const fast = policy.fastRules
-  const limit = fast ? fastRuleText(fast) : MAX_RULE_TEXT
+  const cost = policy.fastRulesCost
+  const limit = fast ? fastRuleText(fast, cost) : MAX_RULE_TEXT
   if (fast && limit === MAX_RULE_TEXT) {
-    out.push(finding('long', 'note', 'rules', 'too-many-fast-rules', `${num(fast)} rules could run on longer commands, more than ` +
-      `${num(MAX_FAST_RULES)}: so every rule runs only on commands of up to ${kib(MAX_RULE_TEXT)}`))
+    const most = FAST_RULE_TEXT[FAST_RULE_TEXT.length - 1][0]
+    out.push(fast > MAX_FAST_RULES
+      ? finding('long', 'note', 'rules', 'too-many-fast-rules', `${num(fast)} rules could run on longer commands, more than ` +
+        `${num(MAX_FAST_RULES)}: so every rule runs only on commands of up to ${kib(MAX_RULE_TEXT)}`)
+      : finding('long', 'note', 'rules', 'fast-rules-cost', `the ${plural(fast, 'rule')} that could run on longer commands cost ` +
+        `${num(cost)} together, more than ${num(most)}: so every rule runs only on commands of up to ${kib(MAX_RULE_TEXT)}`))
   }
   const shortOnly = []
   policy.rules.forEach((r, i) => {
@@ -495,7 +501,7 @@ function longFindings(policy) {
     shortOnly.push(`rules[${i}]`)
     out.push(finding('long', 'note', `rules[${i}]`, 'short-commands-only', SHORT_ONLY_TEXT))
   })
-  return { out, long: { limit, rules: n, fast, shortOnly: { ref: capRefs(shortOnly, JSON_REFS), refs: shortOnly.length } } }
+  return { out, long: { limit, rules: n, fast, cost, shortOnly: { ref: capRefs(shortOnly, JSON_REFS), refs: shortOnly.length } } }
 }
 
 /** At most JSON_REFS findings of one section and code: { findings, omitted: [{ section, code, level, count }] }. */

@@ -371,7 +371,7 @@ test('--json: a stable shape of counts, fixed codes and references', () => {
     remoteIsProd: true, unknownIsProd: true, owners: 0 })
   assert.deepEqual(c.notRun, { rules: { ref: null, refs: 0 }, ignore: { ref: null, refs: 0 } })
   // Its one rule starts with a scan, so it runs only on commands of up to 4 KiB.
-  assert.deepEqual(c.longCommands, { limit: 4096, rules: 1, fast: 0, shortOnly: { ref: 'rules[0]', refs: 1 } })
+  assert.deepEqual(c.longCommands, { limit: 4096, rules: 1, fast: 0, cost: 0, shortOnly: { ref: 'rules[0]', refs: 1 } })
   assert.deepEqual(c.findingsOmitted, [])
   assert.deepEqual(c.coverage.map((x) => x.category), BUILT_INS)
   for (const x of c.coverage) {
@@ -387,7 +387,7 @@ test('--json: a stable shape of counts, fixed codes and references', () => {
     text: 'starts with a scan (such as .*, \\s* or [^;]*), which reads on from every command start: put literal text first, such as the program name' },
   { section: 'long', level: 'note', ref: 'rules[0]', code: 'short-commands-only',
     text: 'runs only on commands of up to 4 KiB: on a longer one the hook asks "Command vetobench could not check" unless something else asks; ' +
-      'to run it on longer commands, start it with literal text and use at most one open-ended repeat' }])
+      'to run it on longer commands, start it with literal text and use at most one open-ended repeat, with little after it' }])
   assert.deepEqual([c.pass, c.problems, c.warnings, c.notes], [false, 1, 1, 1])
   assert.deepEqual(rowOf(c, 'push-to-main').reasons, [{ code: 'ignore', ref: 'ignore[0]', refs: 1, samples: 2 }])
 })

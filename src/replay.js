@@ -3,7 +3,7 @@
 // The one text from a policy file that is printed is an owner label, which compilePolicy restricts to a short name.
 import { readFileSync, existsSync } from 'node:fs'
 import { listTranscripts, jsonlLines, parseLine, isSecretRule } from './analyze.js'
-import { fastRule } from './regex-shape.js'
+import { fastCost } from './regex-shape.js'
 
 /** Ask categories, in display order. The names are fixed: a policy file can switch them off or add rules to them, never rename them. */
 export const CATEGORIES = [
@@ -59,20 +59,24 @@ export const MAX_VARS = 256
  * simple one can still take a long time on a long run of blanks or of `NAME=value;`. Rules, which the anchor puts behind
  * every command start (a rule that begins with `.*` then costs about the cube of the length), run only on a command
  * whose text with heredoc bodies cut out is at most MAX_RULE_TEXT characters; on a longer one they are left out
- * (incomplete). A fast rule (fastRule in regex-shape.js: literal text first, at most one open-ended repeat) costs at
- * worst about its text's length squared over its literal's length, so it runs on longer text while the policy's fast
- * rules are few: on up to 16 KiB (MAX_FAST_RULE_TEXT) with at most 4 of them, on up to 8 KiB with at most 20
- * (MAX_FAST_RULES); with more, every rule keeps MAX_RULE_TEXT (FAST_RULE_TEXT, fastRuleText). The tiers come from timing
- * the costliest fast rules the shape allows, that many at a time, on text made to slow them down (see docs/hook.md and
- * test/long-rules.test.js). Ignore patterns, tested as written, run only on commands of at most MAX_IGNORE_TEXT
+ * (incomplete). A fast rule (fastRule in regex-shape.js: literal text first, at most one open-ended repeat, little after
+ * it) has a cost, read from its source (fastCost): its worst-case time is about that cost times the square of the
+ * text's length, or grows as the length for a cost of 0. So the policy's fast rules run on longer text while their
+ * costs add up to little and they are few: on up to 16 KiB (MAX_FAST_RULE_TEXT) while the sum is at most 2, on up to
+ * 8 KiB while it is at most 8, and with more than MAX_FAST_RULES of them, or a larger sum, every rule keeps
+ * MAX_RULE_TEXT (FAST_RULE_TEXT, fastRuleText). The tiers come from timing the costliest fast rules, up to the tier's
+ * sum, on text made to slow them down, under every flag a fast rule may use and with characters past Latin-1 in the
+ * text (see docs/hook.md). Ignore patterns, tested as written, run only on commands of at most MAX_IGNORE_TEXT
  * characters; a longer one is skipped by none. */
 export const MAX_RULE_TEXT = 4096
 export const MAX_FAST_RULE_TEXT = 16 * 1024
 export const MAX_FAST_RULES = 20
-/** [most fast rules in the policy, the text they run on], from the longest text down. */
-export const FAST_RULE_TEXT = Object.freeze([Object.freeze([4, MAX_FAST_RULE_TEXT]), Object.freeze([MAX_FAST_RULES, 8 * 1024])])
-/** The longest text a policy's fast rules run on, for a policy with this many of them: MAX_RULE_TEXT past the last tier. */
-export const fastRuleText = (count) => FAST_RULE_TEXT.find(([most]) => count <= most)?.[1] ?? MAX_RULE_TEXT
+/** [the most the fast rules' costs may add up to, the text they then run on], from the longest text down. */
+export const FAST_RULE_TEXT = Object.freeze([Object.freeze([2, MAX_FAST_RULE_TEXT]), Object.freeze([8, 8 * 1024])])
+/** The longest text a policy's fast rules run on: count of them whose costs add up to cost. MAX_RULE_TEXT past the last
+ * tier, or with more than MAX_FAST_RULES. */
+export const fastRuleText = (count, cost) => (count > MAX_FAST_RULES ? MAX_RULE_TEXT
+  : FAST_RULE_TEXT.find(([most]) => cost <= most)?.[1] ?? MAX_RULE_TEXT)
 export const MAX_IGNORE_TEXT = 32 * 1024
 
 /** Thrown when a command line goes past a limit that could hide a command from the detectors. */
@@ -1046,23 +1050,25 @@ function anchorIndex(text, key) {
 }
 
 /**
- * What compilePolicy keeps of a rule beyond its regular expression: { fast }, and for a fast rule with the anchor,
- * { scan, key }. A fast rule runs on longer text (fastRuleText), and one with the anchor runs in two parts that give the
- * same answer as its anchored expression: scan, the rule as written with the g flag, finds each place where it matches,
- * and anchorIndex (per key: the flags i, m and u, which change what the anchor matches) says whether a command can start
- * there. Together they match where the rule matches right after a command start, which is what the anchored expression
- * matches. A rule's own cost then no longer multiplies with the anchor's (a fast rule that matched inside a long run of
- * `NAME=value` was tried from every command start before it), and the anchor is worked out once per command for all
- * rules (ruleMatches).
+ * What compilePolicy keeps of a rule beyond its regular expression: { fast, cost }, and for a fast rule with the anchor,
+ * { scan, key }. A fast rule runs on longer text (fastRuleText, by the sum of the fast rules' costs: fastCost), and one
+ * with the anchor runs in two parts that give the same answer as its anchored expression: scan, the rule as written with
+ * the g flag, finds each place where it matches, and anchorIndex (per key: the flags i, m and u, which change what the
+ * anchor matches) says whether a command can start there. A fast rule's match never starts on a blank, where anchorIndex
+ * would fall back on the anchor itself. Together they match where the rule matches right after a command start, which
+ * is what the anchored expression matches. A rule's own cost then no longer multiplies with the anchor's (a fast rule
+ * that matched inside a long run of `NAME=value` was tried from every command start before it), and the anchor is worked
+ * out once per command for all rules (ruleMatches).
  */
 function fastParts(r) {
   const flags = r.flags ?? ''
-  if (!fastRule(r.match, flags)) return { fast: false }
-  if (r.anywhere) return { fast: true }
+  const cost = fastCost(r.match, flags)
+  if (cost === null) return { fast: false, cost: 0 }
+  if (r.anywhere) return { fast: true, cost }
   try {
-    return { fast: true, scan: new RegExp(r.match, `${flags}g`), key: [...'imu'].filter((c) => flags.includes(c)).join('') }
+    return { fast: true, cost, scan: new RegExp(r.match, `${flags}g`), key: [...'imu'].filter((c) => flags.includes(c)).join('') }
   } catch {
-    return { fast: false }
+    return { fast: false, cost: 0 }
   }
 }
 
@@ -1172,8 +1178,11 @@ export function compilePolicy(raw = {}, { dropBadOwners = false } = {}) {
   let owners = []
   try { owners = compileOwners(raw.owners, names) } catch (e) { if (!dropBadOwners) throw e }
   const detectors = DETECTORS.filter(([k]) => !disable.includes(k))
+  const fastRules = rules.filter((r) => r.fast).length
+  // In hundredths, as fastCost gives them, so that the sum is exact.
+  const fastRulesCost = rules.reduce((sum, r) => sum + Math.round(r.cost * 100), 0) / 100
   return {
-    detectors, rules, ignore, localHosts, prodHosts, branches, owners, fastRules: rules.filter((r) => r.fast).length,
+    detectors, rules, ignore, localHosts, prodHosts, branches, owners, fastRules, fastRulesCost, fastText: fastRuleText(fastRules, fastRulesCost),
     remoteIsProd: bool('remoteIsProd', true), unknownIsProd: bool('unknownIsProd', true),
     // Counts and fixed names only: safe to print. owners only when the policy has some, so other outputs stay as they were.
     summary: { categories: detectors.length, disabled: disable.filter((d, i) => disable.indexOf(d) === i), rules: rules.length,
@@ -1245,34 +1254,47 @@ function ownerOf(owners, categories, found, text) {
  * command never lets it pass silently. When the check was incomplete (a variable bound left a reference or an
  * assignment out, or the text was too long for the policy's rules), the categories that did match are the answer, and
  * UNCHECKED with no owner when none did.
+ *
+ * deadline (hook run only): a Date.now() time. Past it, before the next detector, rule or ignore pattern, the check stops
+ * and the answer is the UNCHECKED ask, whatever matched so far. A regular expression that runs cannot be stopped, so it
+ * bounds the sum over many of them, not one. Without it (replay, policy check) the answer never depends on time.
  */
-export function askDecision(command, policy = DEFAULT_POLICY) {
+export function askDecision(command, policy = DEFAULT_POLICY, { deadline } = {}) {
   try {
-    return decide(command, policy)
+    return decide(command, policy, lateness(deadline))
   } catch {
     return unchecked()
   }
 }
+
+/** A function that says whether the deadline has passed (never, without one). */
+const lateness = (deadline) => (typeof deadline === 'number' ? () => Date.now() > deadline : () => false)
 
 /**
  * askDecision for a command the policy's ignore patterns may skip: null when one of them matches it. It never throws: an
  * ignore pattern that throws gives the UNCHECKED ask too. A command longer than MAX_IGNORE_TEXT is not tested against
- * them, so none skips it.
+ * them, so none skips it. deadline: as for askDecision, checked before each ignore pattern too.
  */
-export function commandDecision(command, policy = DEFAULT_POLICY) {
+export function commandDecision(command, policy = DEFAULT_POLICY, { deadline } = {}) {
+  const late = lateness(deadline)
   try {
-    if (String(command ?? '').length <= MAX_IGNORE_TEXT && policy.ignore.some((rx) => rx.test(command))) return null
+    if (String(command ?? '').length <= MAX_IGNORE_TEXT) {
+      for (const rx of policy.ignore) {
+        if (late()) return unchecked()
+        if (rx.test(command)) return null
+      }
+    }
   } catch {
     return unchecked()
   }
-  return askDecision(command, policy)
+  return askDecision(command, policy, { deadline })
 }
 
-function decide(command, policy) {
+function decide(command, policy, late) {
   const { text, segs, incomplete: partial } = parseCommand(command)
   // The policy's rules run only on text up to MAX_RULE_TEXT characters, its fast ones on longer text while they are few
-  // (fastRuleText); a rule left out makes the check incomplete.
-  const rules = text.length <= MAX_RULE_TEXT ? policy.rules : text.length <= fastRuleText(policy.fastRules ?? 0) ? policy.rules.filter((r) => r.fast) : []
+  // and cost little (fastText); a rule left out makes the check incomplete.
+  const rules = text.length <= MAX_RULE_TEXT ? policy.rules : text.length <= (policy.fastText ?? MAX_RULE_TEXT) ? policy.rules.filter((r) => r.fast) : []
   const incomplete = partial || rules.length < policy.rules.length
   const owners = String(command ?? '').length <= MAX_OWNER_COMMAND ? policy.owners ?? [] : []
   // Per category hit: the hosts and protected branches its simple commands target (collected only for owners), at most
@@ -1283,6 +1305,7 @@ function decide(command, policy) {
   const seenBranches = new Set()
   const keep = (seen, v) => seen.has(v) || (seen.size < MAX_OWNER_DISTINCT && Boolean(seen.add(v)))
   for (const [name, test] of policy.detectors) {
+    if (late()) return unchecked()
     for (const s of segs) {
       if (!test(s, policy)) continue
       const f = at(name)
@@ -1292,7 +1315,11 @@ function decide(command, policy) {
     }
   }
   const anchors = new Map()
-  for (const r of rules) if (ruleMatches(r, text, anchors)) at(r.category)
+  for (const r of rules) {
+    if (late()) return unchecked()
+    if (ruleMatches(r, text, anchors)) at(r.category)
+  }
+  if (late()) return unchecked()
   const categories = CATEGORIES.map(([k]) => k).filter((k) => found.has(k))
   // Part of the check was left out and nothing else asked: the part left out could have, so ask as UNCHECKED.
   if (incomplete && !categories.length) return unchecked()
