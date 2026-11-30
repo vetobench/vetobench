@@ -49,7 +49,7 @@ Example, with a synthetic policy:
 ```
 
 ```
-vetobench 0.3.0 policy check: 1 problem, 3 warnings
+vetobench 0.4.0 policy check: 1 problem, 3 warnings
 Policy: 11 of 12 built-in categories on, 3 rules of your own, 1 ignore pattern, 0 local and 1 production host pattern(s), 1 protected branch pattern, 2 owners entries.
 Off: Pull request merge.
 
