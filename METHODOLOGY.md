@@ -230,7 +230,7 @@ Approving every action one by one does not scale; knowing who owns what does. `o
 
   Owners that break a rule of this section are a policy error for `replay` and `hook install`. `hook run` drops the owners instead and still asks, without labels, and `hook test` reports that as a warning. Any other policy error still makes the hook fail open.
 - **Output.** The hook's reason becomes `vetobench policy: <category labels> (owner: <owner>)`. `replay` adds "Asks by owner": one line per owner label, in the order the file first names it, with its asks and their share of all asks (a label with no ask shows 0), then "Asks without an owner". `--json` adds `asksByOwner` (a list of `{"owner", "asks"}`), `asksWithoutOwner`, and `policy.owners`, the number of entries. `hook install` and `hook test` print the number of entries, not the labels. Without owners, the output is unchanged.
-- **Versions.** Owners need the release that adds them (see the changelog). vetobench 0.3.0 and older reject `owners` as an unknown field, so a hook that runs one of those fails open. `vetobench hook test` warns when the installed hook runs an older vetobench than the copy testing it.
+- **Versions.** Owners need vetobench 0.4.0 or later: 0.3.0 and older reject `owners` as an unknown field, so a hook that runs one of those fails open. `vetobench hook test` warns when the installed hook runs an older vetobench than the copy testing it.
 
 ### Labels (`--labels file`)
 
