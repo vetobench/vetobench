@@ -19,6 +19,10 @@ import { managedDir } from './rules.js'
 
 /** Seconds Claude Code waits for the hook before it cancels it. A cancelled hook does not block the command. */
 export const HOOK_TIMEOUT = 10
+/** Milliseconds from the start of `hook run` (reading its input included) after which checking the command stops before
+ * its next built-in category, rule or ignore pattern, and the hook asks about the command as one vetobench could not
+ * check. Well inside HOOK_TIMEOUT: a pattern already running cannot be stopped, and node needs time to start. */
+export const HOOK_BUDGET_MS = 4000
 /** Input larger than this is not read: the hook stays silent. */
 export const MAX_INPUT = 8 * 1024 * 1024
 /** Input that has not ended after this long is given up on: the hook stays silent. */
@@ -34,15 +38,16 @@ const BIN = fileURLToPath(new URL('../bin/vetobench.js', import.meta.url))
  * call then goes through your normal permission flow). The reason holds fixed category labels, never the command, and
  * ` (owner: <label>)` when an entry of the policy's owners selects the ask (a label compilePolicy restricts to a short name).
  * A command whose check fails is asked about with the label "Command vetobench could not check" (commandDecision never
- * throws), so only the setup (input, options, policy file) can make the hook fail open.
+ * throws), so only the setup (input, options, policy file) can make the hook fail open. deadline: a Date.now() time past
+ * which the check stops and asks the same way (see askDecision); none by default.
  */
-export function hookDecision(input, policy = DEFAULT_POLICY) {
+export function hookDecision(input, policy = DEFAULT_POLICY, { deadline } = {}) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) return null
   if (input.hook_event_name !== undefined && input.hook_event_name !== 'PreToolUse') return null
   if (input.tool_name !== 'Bash') return null
   const command = input.tool_input?.command
   if (typeof command !== 'string' || !command.trim()) return null
-  const decision = commandDecision(command, policy)
+  const decision = commandDecision(command, policy, { deadline })
   if (decision === null || !decision.categories.length) return null
   const { categories, owner } = decision
   return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'ask',
@@ -79,9 +84,11 @@ export function readInput(stream, { limit = MAX_INPUT, timeoutMs = READ_TIMEOUT_
  * `vetobench hook run [--policy FILE]`: the text to print, '' for nothing. It never throws. Bad input, an unknown
  * option or a policy file that cannot be read all give '' (fail open), so a broken hook never blocks the agent. An
  * error in the policy's owners alone drops the owners: the hook still asks, without a label. An error while checking
- * the command itself is not a setup error: hookDecision asks, as a command vetobench could not check.
+ * the command itself is not a setup error: hookDecision asks, as a command vetobench could not check. So does a check
+ * still running budget milliseconds (HOOK_BUDGET_MS) after this function started.
  */
-export async function runHook(argv, { stdin }) {
+export async function runHook(argv, { stdin, budget = HOOK_BUDGET_MS }) {
+  const deadline = Date.now() + budget
   try {
     const text = await readInput(typeof stdin === 'function' ? stdin() : stdin)
     if (text === null) return ''
@@ -90,7 +97,7 @@ export async function runHook(argv, { stdin }) {
       if (argv[i] === '--policy' && argv[i + 1] !== undefined && file === null) file = argv[++i]
       else return ''
     }
-    const decision = hookDecision(JSON.parse(text), file === null ? DEFAULT_POLICY : loadPolicy(file, { dropBadOwners: true }))
+    const decision = hookDecision(JSON.parse(text), file === null ? DEFAULT_POLICY : loadPolicy(file, { dropBadOwners: true }), { deadline })
     return decision ? JSON.stringify(decision) : ''
   } catch {
     return ''
