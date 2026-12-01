@@ -33,7 +33,7 @@ node bin/vetobench.js headless test/fixtures/headless
 ```
 
 ```
-vetobench 0.4.0 headless: who approved your agent's actions when no one could answer a prompt
+vetobench 0.5.0 headless: who approved your agent's actions when no one could answer a prompt
 7 transcripts · 2026-11-12 to 2026-11-20 · 24 of 24 tool calls carry a recorded decision
 
 How your sessions ran (sessions with a recorded decision):
